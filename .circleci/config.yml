@@ -1,0 +1,40 @@
+# احتياطي GitHub Actions: نفس sync.py بنفس المدخلات. يُطلق فقط من Worker egx-control عند فشل إطلاق GitHub
+# (POST /api/v2/project/gh/<owner>/periodic-sync/pipeline مع parameters). لا جدول هنا كي لا يعمل مرتين.
+# المتغيرات (SRC_*, S3_*) تُضبط في إعدادات مشروع CircleCI عبر API، لا في هذا الملف.
+version: 2.1
+
+parameters:
+  slot:
+    type: string
+    default: ""
+  day:
+    type: string
+    default: ""
+  mode:
+    type: string
+    default: "tick"
+  run_sync:
+    type: boolean
+    default: false
+
+jobs:
+  sync:
+    docker:
+      - image: cimg/python:3.11
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Run
+          no_output_timeout: 6m
+          environment:
+            SLOT: << pipeline.parameters.slot >>
+            DAY: << pipeline.parameters.day >>
+            MODE: << pipeline.parameters.mode >>
+          command: timeout 360 python3 sync.py
+
+workflows:
+  fallback-sync:
+    when: << pipeline.parameters.run_sync >>
+    jobs:
+      - sync
