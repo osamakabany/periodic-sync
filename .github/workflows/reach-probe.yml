@@ -1,0 +1,25 @@
+name: reach-probe
+# قياس: هل المصادر تحجب عناوين مراكز البيانات؟ طلب واحد لكل رابط، يطبع الكود والحجم والزمن فقط.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe
+        run: |
+          echo "runner ip: $(curl -s --max-time 10 https://api.ipify.org)"
+          UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+          for u in \
+            https://www.egx.com.eg/ar/homepage.aspx \
+            https://www.egx.com.eg/en/prices.aspx \
+            https://www.egx.com.eg/ar/disclosure.aspx \
+            https://www.mubasher.info/countries/eg \
+            https://www.arabfinance.com/ ; do
+            r=$(curl -s -o /tmp/b -w "%{http_code} %{size_download} %{time_total}" --max-time 25 -A "$UA" -L "$u" || echo "ERR")
+            t=$(grep -oiE "<title>[^<]{0,80}" /tmp/b 2>/dev/null | head -1)
+            echo "$u -> $r | $t"
+          done
