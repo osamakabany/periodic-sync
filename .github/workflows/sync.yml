@@ -33,9 +33,7 @@ jobs:
           SLOT: ${{ github.event.inputs.slot }}
           DAY: ${{ github.event.inputs.day }}
           MODE: ${{ github.event.inputs.mode }}
-          SRC_URL_A: ${{ secrets.SRC_URL_A }}
-          SRC_URL_B: ${{ secrets.SRC_URL_B }}
-          SRC_KEYS: ${{ secrets.SRC_KEYS }}
+          SRC_SPEC: ${{ secrets.SRC_SPEC }}
           S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
           S3_BUCKET: ${{ secrets.S3_BUCKET }}
           S3_KEY_ID: ${{ secrets.S3_KEY_ID }}
