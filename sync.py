@@ -124,15 +124,15 @@ def sign(method, path, query, headers, payload_hash, key_id, secret, amz_date, r
     return f"AWS4-HMAC-SHA256 Credential={key_id}/{scope}, SignedHeaders={signed}, Signature={sig}"
 
 
-def store_request(cfg, method, key, body=b""):
+def store_request(cfg, method, key, body=b"", query=""):
     base = cfg["endpoint"].rstrip("/")
     host = urllib.parse.urlparse(base).netloc
     path = f"/{cfg['bucket']}/{key}"
     amz = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     ph = hashlib.sha256(body).hexdigest()
     headers = {"host": host, "x-amz-content-sha256": ph, "x-amz-date": amz}
-    auth = sign(method, path, "", headers, ph, cfg["key_id"], cfg["secret"], amz)
-    req = urllib.request.Request(base + urllib.parse.quote(path, safe="/~"), data=body if method == "PUT" else None,
+    auth = sign(method, path, query, headers, ph, cfg["key_id"], cfg["secret"], amz)
+    req = urllib.request.Request(base + urllib.parse.quote(path, safe="/~") + (("?" + query) if query else ""), data=body if method == "PUT" else None,
                                  method=method,
                                  headers={"x-amz-content-sha256": ph, "x-amz-date": amz, "Authorization": auth})
     with urllib.request.urlopen(req, timeout=40) as r:
