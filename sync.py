@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch a configured set of pages and store their table markup, gzipped, in an object store.
+"""Fetch order-book depth and trades per symbol from the JSON API and store the raw JSON, gzipped, in an object store.
 
 Standard library only. All endpoints, key lists and credentials come from the environment.
 Output is counts and timings only.
@@ -23,6 +23,9 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 TABLE = re.compile(r"<table\b.*?</table>", re.I | re.S)
 KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,24}$")
 CFG_OBJECT = "cfg/keys.json"
+API = os.environ.get("SRC_API", "https://www.arabfinance.com/api/Feed/")
+# kind a = order book depth, kind b = trades (JSON API; the old HTML pages return 404 since 2026-12-01)
+ENDPOINT = {"a": ("getMarketDepthPerPrice", "isincode", "&count=1000"), "b": ("symboltrades", "symbolCode", "")}
 
 
 # ---------- planning ----------
@@ -71,18 +74,38 @@ def fetch(url, timeout=25):
     return last, ""
 
 
-def tables_of(html):
-    return "".join(TABLE.findall(html))
+def isin_map():
+    """key (lower case, from Reuters code KEY.CA) -> ISIN, from the one-call market list."""
+    status, body = fetch(API + "marketwatch", timeout=30)
+    if status != 200:
+        return status, {}
+    j = json.loads(body)
+    rows = j if isinstance(j, list) else next((v for v in j.values() if isinstance(v, list)), [])
+    out = {}
+    for x in rows:
+        code = str(x.get("Reuters") or "").strip().upper()
+        if code.endswith(".CA") and x.get("SYMBOL_CODE"):
+            out[code[:-3].lower()] = x["SYMBOL_CODE"]
+    return 200, out
 
 
-def fetch_one(job, templates, jitter, deadline=None):
+def fetch_one(job, isins, jitter, deadline=None):
     kind, key = job
     if deadline is not None and time.time() > deadline:
         return {"p": kind, "k": key, "s": -1, "t": int(time.time()), "b": ""}
     time.sleep(random.random() * jitter)
     t = time.time()
-    status, body = fetch(templates[kind].replace("{k}", urllib.parse.quote(key, safe="")))
-    return {"p": kind, "k": key, "s": status, "t": int(t), "b": tables_of(body) if status == 200 else ""}
+    isin = isins.get(key.lower())
+    if not isin:
+        return {"p": kind, "k": key, "s": 404, "t": int(t), "b": ""}
+    path, param, extra = ENDPOINT[kind]
+    status, body = fetch(f"{API}{path}?{param}={urllib.parse.quote(isin, safe='')}{extra}")
+    if status == 200:
+        try:
+            json.loads(body)
+        except ValueError:
+            status, body = 502, ""
+    return {"p": kind, "k": key, "s": status, "t": int(t), "b": body if status == 200 else ""}
 
 
 # ---------- object store (SigV4) ----------
@@ -136,13 +159,12 @@ def load_keys(cfg):
 # ---------- run ----------
 def main():
     t0 = time.time()
-    need = ["SRC_URL_A", "SRC_URL_B", "S3_ENDPOINT", "S3_BUCKET", "S3_KEY_ID", "S3_SECRET"]
+    need = ["S3_ENDPOINT", "S3_BUCKET", "S3_KEY_ID", "S3_SECRET"]
     if any(not os.environ.get(n) for n in need):
         print("missing configuration")
         return 2
     cfg = {"endpoint": os.environ["S3_ENDPOINT"], "bucket": os.environ["S3_BUCKET"],
            "key_id": os.environ["S3_KEY_ID"], "secret": os.environ["S3_SECRET"]}
-    templates = {"a": os.environ["SRC_URL_A"], "b": os.environ["SRC_URL_B"]}
     mode = "close" if os.environ.get("MODE") == "close" else "tick"
     now = dt.datetime.now(dt.timezone.utc)
     slot = os.environ.get("SLOT", "")
@@ -152,6 +174,10 @@ def main():
     if not re.fullmatch(r"\d{8}", day):
         day = f"{now:%Y%m%d}"
     keys, prio = load_keys(cfg)
+    mw_status, isins = isin_map()
+    if mw_status != 200 or not isins:
+        print(f"::error::ALL SOURCES DOWN: marketwatch http={mw_status}")
+        isins = {}
     if not keys:
         print("no keys")
         return 2
@@ -160,7 +186,7 @@ def main():
     budget = float(os.environ.get("SYNC_BUDGET", "100"))
     deadline = time.time() + budget if mode != "close" else None
     with cf.ThreadPoolExecutor(workers) as ex:
-        recs = list(ex.map(lambda j: fetch_one(j, templates, 0.1, deadline), jobs))
+        recs = list(ex.map(lambda j: fetch_one(j, isins, 0.1, deadline), jobs))
     done = [r for r in recs if r["s"] != -1]
     skipped = len(recs) - len(done)
     recs = done
@@ -170,7 +196,7 @@ def main():
         if r["s"] != 200:
             errs[str(r["s"])] = errs.get(str(r["s"]), 0) + 1
     fetch_secs = round(time.time() - t0, 1)
-    meta = {"v": 1, "slot": slot, "mode": mode, "t0": int(t0), "pages": len(recs), "ok": ok, "errs": errs, "skipped": skipped, "secs": fetch_secs}
+    meta = {"v": 1, "slot": slot, "mode": mode, "t0": int(t0), "pages": len(recs), "ok": ok, "errs": errs, "skipped": skipped, "fmt": "json", "down": ok == 0, "secs": fetch_secs}
     lines = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + recs]
     raw = gzip.compress("\n".join(lines).encode("utf-8"), 6, mtime=0)
     name = "close" if mode == "close" else slot
@@ -185,6 +211,8 @@ def main():
             time.sleep(1 + attempt)
     print(f"pages={len(recs)} ok={ok} skipped={skipped} errors={errs} bytes={len(raw)} fetch_s={fetch_secs} "
           f"total_s={round(time.time() - t0, 1)} stored={stored}")
+    if ok == 0:
+        print(f"::error::ALL SOURCES DOWN slot={slot}: pages={len(recs)} ok=0 errors={errs}")
     return 0 if stored and ok >= 0.7 * len(recs) else 1
 
 
