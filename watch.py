@@ -75,10 +75,15 @@ def main():
     slots = list_slots(cfg, day)
     meta = slot_meta(cfg, day, slots[-1]) if slots else None
     alerts = evaluate(now, slots, meta)
+    if os.environ.get("FORCE_TEST") == "true":      # proof that the channel works: one message, no marker, no state change
+        alerts = [("test", f"TEST message (watch.py forced): day={day} slots={len(slots)} newest={slots[-1] if slots else None}.")]
     print(f"day={day} slots={len(slots)} newest={slots[-1] if slots else None} alerts={[k for k, _ in alerts]}")
     run = os.environ.get("RUN_URL", "")
     for kind, text in alerts:
         marker = f"alerts/{day}/{kind}.json"
+        if kind == "test":
+            print("alert sent: test" if telegram(f"[EGX] {text} {run}".strip()) else "alert failed: test")
+            continue
         try:
             prev = json.loads(sync.store_request(cfg, "GET", marker)[1])
             if time_since(prev.get("t", 0)) < REPEAT_MIN * 60:
