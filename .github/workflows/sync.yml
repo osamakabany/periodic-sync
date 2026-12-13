@@ -21,7 +21,6 @@ concurrency:
 
 jobs:
   run:
-    if: ${{ false }}  # paused 2026-12-13: source pages return 404; every slot stored empty files. Remove this line to resume.
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
