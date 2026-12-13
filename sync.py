@@ -211,6 +211,11 @@ def main():
             time.sleep(1 + attempt)
     print(f"pages={len(recs)} ok={ok} skipped={skipped} errors={errs} bytes={len(raw)} fetch_s={fetch_secs} "
           f"total_s={round(time.time() - t0, 1)} stored={stored}")
+    if stored:   # status survives the PC draining raw/ (the watcher reads this, not the slot list)
+        try:
+            store_request(cfg, "PUT", "status/last.json", json.dumps(meta).encode())
+        except Exception:
+            pass
     if ok == 0:
         print(f"::error::ALL SOURCES DOWN slot={slot}: pages={len(recs)} ok=0 errors={errs}")
     return 0 if stored and ok >= 0.7 * len(recs) else 1

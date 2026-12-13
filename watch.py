@@ -34,26 +34,23 @@ def slot_meta(cfg, day, slot):
     return json.loads(gzip.decompress(raw).decode("utf-8").split("\n", 1)[0])
 
 
-def evaluate(now, slots, meta):
-    """Pure decision: list of (kind, text). now is Cairo time; slots are HHMM strings (UTC slot names); meta is the newest slot's header."""
+def evaluate(now, status):
+    """Pure decision. now = Cairo time; status = the newest run's header (status/last.json) or None."""
     t = now.timetz().replace(tzinfo=None)
     if now.weekday() in (4, 5) or not (SESSION[0] <= t <= SESSION[1]):
         return []
+    if not status:
+        return [("missed", f"No run status found (Cairo {now:%H:%M}).")]
     out = []
-    utc = now.astimezone(dt.timezone.utc)
-    if not slots:
-        return [("missed", f"No slot stored today (Cairo {now:%H:%M}).")]
-    last = utc.replace(hour=int(slots[-1][:2]), minute=int(slots[-1][2:]), second=0, microsecond=0)
-    age = (utc - last).total_seconds() / 60
+    age = (now.timestamp() - status.get("t0", 0)) / 60
     if age > LATE_MIN:
-        out.append(("missed", f"Missed slot: newest stored slot {slots[-1]} UTC is {age:.0f} min old (Cairo {now:%H:%M})."))
-    if meta:
-        pages, ok, errs = meta.get("pages", 0), meta.get("ok", 0), meta.get("errs", {})
-        nf = errs.get("404", 0)
-        if pages and ok == 0:
-            out.append(("ok0", f"ALL SOURCES DOWN: slot {meta.get('slot')} pages={pages} ok=0 errors={errs}."))
-        elif pages and nf / pages > NOT_FOUND_MAX:
-            out.append(("404", f"Many 404s: slot {meta.get('slot')} pages={pages} ok={ok} 404={nf} ({100 * nf / pages:.0f}%, baseline about 5%)."))
+        out.append(("missed", f"Missed slot: newest run (slot {status.get('slot')}) is {age:.0f} min old (Cairo {now:%H:%M})."))
+    pages, ok, errs = status.get("pages", 0), status.get("ok", 0), status.get("errs", {})
+    nf = errs.get("404", 0)
+    if pages and ok == 0:
+        out.append(("ok0", f"ALL SOURCES DOWN: slot {status.get('slot')} pages={pages} ok=0 errors={errs}."))
+    elif pages and nf / pages > NOT_FOUND_MAX:
+        out.append(("404", f"Many 404s: slot {status.get('slot')} pages={pages} ok={ok} 404={nf} ({100 * nf / pages:.0f}%, baseline about 5%)."))
     return out
 
 
@@ -72,9 +69,12 @@ def main():
            "key_id": os.environ["S3_KEY_ID"], "secret": os.environ["S3_SECRET"]}
     now = dt.datetime.now(CAIRO)
     day = f"{now.astimezone(dt.timezone.utc):%Y%m%d}"
-    slots = list_slots(cfg, day)
-    meta = slot_meta(cfg, day, slots[-1]) if slots else None
-    alerts = evaluate(now, slots, meta)
+    try:
+        status = json.loads(sync.store_request(cfg, "GET", "status/last.json")[1])
+    except Exception:
+        status = None
+    slots = [status["slot"]] if status else []
+    alerts = evaluate(now, status)
     if os.environ.get("FORCE_TEST") == "true":      # proof that the channel works: one message, no marker, no state change
         alerts = [("test", f"TEST message (watch.py forced): day={day} slots={len(slots)} newest={slots[-1] if slots else None}.")]
     print(f"day={day} slots={len(slots)} newest={slots[-1] if slots else None} alerts={[k for k, _ in alerts]}")

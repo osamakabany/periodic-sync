@@ -7,3 +7,4 @@ data/
 out/
 .env*
 __pycache__/
+graphify-out/
