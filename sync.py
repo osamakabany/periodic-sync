@@ -28,6 +28,30 @@ API = os.environ.get("SRC_API", "https://www.arabfinance.com/api/Feed/")
 ENDPOINT = {"a": ("getMarketDepthPerPrice", "isincode", "&count=1000"), "b": ("symboltrades", "symbolCode", "")}
 
 
+# Extra public endpoints of the same site (mapped 2026-12-14): name -> (path under /api/, every N slots; 1 = every slot).
+# Kept raw as records p="x" after the symbol pages; not counted in pages/ok. Static-ish data is fetched every 6th slot (30 min).
+EXTRAS = {
+    "egx_indices": ("Feed/egxindicesdetails", 1),
+    "world_indices": ("International/getMajorIndexesChanges", 1),
+    "metal_energy": ("International/getMetalAndEnergyChanges", 6),
+    "gold": ("Home/Goldprice", 6),
+    "commodities": ("Home/Commoditiesprice", 6),
+    "fx_usd": ("Databank/currency-rates/latest?baseCurrency=usd", 6),
+    "fx_egp": ("Databank/currency-rates/latest?baseCurrency=egp", 6),
+    "policy_rate": ("Home/GetInterestrate", 6),
+    "news_ar": ("Home/latestNews?lang=ar", 6),
+    "news_en": ("Home/latestNews?lang=en", 6),
+    "sectors": ("feed/getallsectornames", 6),
+    "companies": ("Feed/getCompanyNameIsincodeRueter", 6),
+    "calendar_today": ("News/GetCalendarByDate?date={today}", 6),
+}
+
+
+def extras_due(slot, mode):
+    idx = (int(slot[:2]) * 60 + int(slot[2:])) // 5
+    return [n for n, (_, every) in EXTRAS.items() if mode == "close" or idx % every == 0]
+
+
 # ---------- planning ----------
 def slot_of(now):
     m = now.hour * 60 + now.minute
@@ -202,6 +226,17 @@ def main():
     fetch_secs = round(time.time() - t0, 1)
     meta = {"v": 1, "slot": slot, "mode": mode, "t0": int(t0), "pages": len(recs), "ok": ok, "errs": errs, "skipped": skipped, "fmt": "json", "down": ok == 0, "secs": fetch_secs}
     extra = [{"p": "m", "k": "*", "s": 200, "t": int(t0), "b": MW_BODY["b"]}] if MW_BODY["b"] else []   # not counted in pages/ok
+    root = API.rsplit("Feed/", 1)[0] if API.endswith("Feed/") else "https://www.arabfinance.com/api/"
+    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).strftime("%Y-%m-%d")
+    for name in extras_due(slot, mode):
+        path = EXTRAS[name][0].replace("{today}", today)
+        try:
+            st, body = fetch(root + path, timeout=20)
+            if st == 200:
+                json.loads(body)
+        except Exception:
+            st, body = 502, ""
+        extra.append({"p": "x", "k": name, "s": st, "t": int(time.time()), "b": body if st == 200 else ""})
     lines = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + recs + extra]
     raw = gzip.compress("\n".join(lines).encode("utf-8"), 6, mtime=0)
     name = "close" if mode == "close" else slot
