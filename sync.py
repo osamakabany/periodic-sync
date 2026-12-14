@@ -74,11 +74,15 @@ def fetch(url, timeout=25):
     return last, ""
 
 
+MW_BODY = {"b": ""}   # the market list body of this run: kept in the output file (daily open/high/low/close/vwap live in it)
+
+
 def isin_map():
     """key (lower case, from Reuters code KEY.CA) -> ISIN, from the one-call market list."""
     status, body = fetch(API + "marketwatch", timeout=30)
     if status != 200:
         return status, {}
+    MW_BODY["b"] = body
     j = json.loads(body)
     rows = j if isinstance(j, list) else next((v for v in j.values() if isinstance(v, list)), [])
     out = {}
@@ -197,7 +201,8 @@ def main():
             errs[str(r["s"])] = errs.get(str(r["s"]), 0) + 1
     fetch_secs = round(time.time() - t0, 1)
     meta = {"v": 1, "slot": slot, "mode": mode, "t0": int(t0), "pages": len(recs), "ok": ok, "errs": errs, "skipped": skipped, "fmt": "json", "down": ok == 0, "secs": fetch_secs}
-    lines = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + recs]
+    extra = [{"p": "m", "k": "*", "s": 200, "t": int(t0), "b": MW_BODY["b"]}] if MW_BODY["b"] else []   # not counted in pages/ok
+    lines = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + recs + extra]
     raw = gzip.compress("\n".join(lines).encode("utf-8"), 6, mtime=0)
     name = "close" if mode == "close" else slot
     key = f"raw/{day}/{name}.jsonl.gz"
