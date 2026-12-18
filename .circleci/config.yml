@@ -26,12 +26,12 @@ jobs:
       - checkout
       - run:
           name: Run
-          no_output_timeout: 6m
+          no_output_timeout: 18m   # the daily pass (AF_DAILY=1, project variable, default off) prints once at its end
           environment:
             SLOT: << pipeline.parameters.slot >>
             DAY: << pipeline.parameters.day >>
             MODE: << pipeline.parameters.mode >>
-          command: timeout 360 python3 sync.py
+          command: timeout 1080 python3 sync.py
 
 workflows:
   fallback-sync:

@@ -22,7 +22,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 18   # close run + daily pass (AF_DAILY=1) about 4-9 min; ticks are bounded by SYNC_BUDGET
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,6 +38,8 @@ jobs:
           SRC_KEYS: ${{ secrets.SRC_KEYS }}
           SYNC_BUDGET: "240"   # 2026-12-14: 100 s skipped 35-219 pages in 5 of 11 slots
           SYNC_WORKERS: "10"
+          AF_DAILY: ${{ vars.AF_DAILY || '0' }}   # 1 = per-company daily file after the close file (repository variable)
+          AF_DAILY_FULL: ${{ vars.AF_DAILY_FULL || '0' }}   # 1 = first run only: no day window on insider/disclosures rows
           S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
           S3_BUCKET: ${{ secrets.S3_BUCKET }}
           S3_KEY_ID: ${{ secrets.S3_KEY_ID }}
