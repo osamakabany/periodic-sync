@@ -14,6 +14,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -81,7 +82,7 @@ def turn_half(rest, idx):
 
 
 # ---------- http ----------
-def fetch(url, timeout=25):
+def fetch(url, timeout=25, no_retry=(400, 401, 403, 404, 410)):
     last = 0
     for _ in (0, 1):
         try:
@@ -90,7 +91,7 @@ def fetch(url, timeout=25):
                 return r.status, r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             last = e.code
-            if e.code in (400, 401, 403, 404, 410):
+            if e.code in no_retry:
                 break
         except Exception:
             last = 0
@@ -184,6 +185,145 @@ def load_keys(cfg):
     return keys, prio
 
 
+# ---------- daily per-company pages (switch AF_DAILY=1, close mode only; default off) ----------
+# page -> {path under /api/ with {id}, id kind (reuter = key upper case, isin = marketwatch ISIN), cadence (daily | thu),
+# tail = keep rows newer than N days by a date key (the first run with AF_DAILY_FULL=1 keeps all rows),
+# drop = keys removed from every kept row}. The code below knows nothing about the pages: add a page by adding a row.
+DAILY_PAGES = {
+    "disclosures": {"path": "News/CompanyProfileDisclosures?companyreuter={id}", "id": "reuter", "every": "daily",
+                    "tail": {"key": "DATE_STAMP", "fmt": "iso", "days": 30}, "drop": ("CONTENT", "ARB_CONTENT")},
+    "insider": {"path": "News/CompanyProfileInternalTrade?companyreuter={id}", "id": "reuter", "every": "daily",
+                "tail": {"key": "date", "fmt": "dmy", "days": 60}},
+    "treasury": {"path": "News/CompanyProfileTreasury?companyreuter={id}", "id": "reuter", "every": "daily"},
+    "dividend": {"path": "News/CompanyProfileDividend?companyreuter={id}", "id": "reuter", "every": "daily"},
+    "news": {"path": "News/GetCompanyNews?CompanyReuter={id}&lang=en", "id": "reuter", "every": "daily"},
+    "info": {"path": "News/GetCompanyInfo?CompanyReuter={id}&lang=en", "id": "reuter", "every": "thu"},
+    "holders": {"path": "News/GetSharholdersInfo?CompanyReuter={id}&lang=en", "id": "reuter", "every": "thu"},
+    "board": {"path": "News/GetBoardMembersInfo?CompanyReuter={id}&lang=en", "id": "reuter", "every": "thu"},
+    "statistics": {"path": "Feed/getSymbolStatistics?symbolCode={id}", "id": "isin", "every": "thu"},
+}
+DAILY_CAP = 2_000_000       # bytes of one record body after trimming; larger = stored as s=413 with no body
+DAILY_STOP = 3              # stop the daily pass after this many answers 429 or 403
+DAILY_NO_RETRY = (400, 401, 403, 404, 410, 429)
+
+
+def _day_of(text, fmt):
+    try:
+        return dt.datetime.strptime(str(text)[:10], "%d/%m/%Y" if fmt == "dmy" else "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def trim_body(body, spec, day, full=False):
+    """Validate the JSON body and apply the page's keep rule; returns text. A row whose date cannot be read is kept."""
+    data = json.loads(body)
+    tail, drop = spec.get("tail"), spec.get("drop", ())
+    if not tail and not drop:
+        return body
+    cutoff = None if (full or not tail) else day - dt.timedelta(days=tail["days"])
+
+    def rows(lst):
+        out = []
+        for x in lst:
+            if not isinstance(x, dict):
+                out.append(x)
+                continue
+            if cutoff is not None:
+                d = _day_of(x.get(tail["key"]), tail["fmt"])
+                if d is not None and d < cutoff:
+                    continue
+            out.append({k: v for k, v in x.items() if k not in drop})
+        return out
+
+    if isinstance(data, list):
+        data = rows(data)
+    elif isinstance(data, dict):
+        data = {k: rows(v) if isinstance(v, list) else v for k, v in data.items()}
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def daily_jobs(keys, isins, day):
+    """(jobs, dead): jobs = [(page, key)] for today's cadence; dead = keys with no marketwatch row (skipped, like depth/trades 404)."""
+    thu = day.weekday() == 3
+    live = [k for k in keys if isins.get(k.lower())]
+    pages = [p for p, s in DAILY_PAGES.items() if s["every"] == "daily" or thu]
+    return [(p, k) for p in pages for k in live], len(keys) - len(live)
+
+
+class Guard:
+    """Counts answers 429/403 of the daily pass; stopped once the limit is reached."""
+    def __init__(self, limit):
+        self.limit, self.hits, self.lock = limit, 0, threading.Lock()
+
+    def hit(self):
+        with self.lock:
+            self.hits += 1
+
+    @property
+    def stopped(self):
+        return self.hits >= self.limit
+
+
+def daily_one(job, ctx):
+    page, key = job
+    if ctx["guard"].stopped or time.time() > ctx["deadline"]:
+        return {"p": "d", "k": f"{page}:{key.upper()}", "s": -1, "t": int(time.time()), "b": ""}
+    time.sleep(random.random() * 0.1)
+    spec = DAILY_PAGES[page]
+    ident = ctx["isins"][key.lower()] if spec["id"] == "isin" else key.upper()
+    t = time.time()
+    st, body = fetch(ctx["root"] + spec["path"].replace("{id}", urllib.parse.quote(ident, safe="")), timeout=40, no_retry=DAILY_NO_RETRY)
+    if st in (429, 403):
+        ctx["guard"].hit()
+    if st == 200:
+        try:
+            body = trim_body(body, spec, ctx["day"], ctx["full"])
+            if len(body.encode("utf-8")) > DAILY_CAP:
+                st, body = 413, ""
+        except Exception:
+            st, body = 502, ""
+    return {"p": "d", "k": f"{page}:{key.upper()}", "s": st, "t": int(t), "b": body if st == 200 else ""}
+
+
+def run_daily(cfg, keys, isins, day_text, root, workers):
+    """Fetch the per-company pages and store raw/<day>/daily.jsonl.gz. Never raises into the caller's exit code."""
+    t0 = time.time()
+    day = dt.datetime.strptime(day_text, "%Y%m%d").date()
+    full = os.environ.get("AF_DAILY_FULL", "0") == "1"
+    if not isins:
+        print("daily: skipped, no market list")
+        return
+    jobs, dead = daily_jobs(keys, isins, day)
+    guard = Guard(max(1, int(os.environ.get("AF_DAILY_STOP", DAILY_STOP))))
+    ctx = {"guard": guard, "deadline": t0 + float(os.environ.get("AF_DAILY_BUDGET", "600")), "isins": isins,
+           "root": root, "day": day, "full": full}
+    with cf.ThreadPoolExecutor(workers) as ex:
+        recs = list(ex.map(lambda j: daily_one(j, ctx), jobs))
+    done = [r for r in recs if r["s"] != -1]
+    skipped = len(recs) - len(done)
+    errs = {}
+    for r in done:
+        if r["s"] != 200:
+            errs[str(r["s"])] = errs.get(str(r["s"]), 0) + 1
+    ok = sum(1 for r in done if r["s"] == 200)
+    meta = {"v": 1, "slot": "close", "mode": "daily", "t0": int(t0), "pages": len(done), "ok": ok, "errs": errs, "skipped": skipped,
+            "fmt": "json", "down": ok == 0, "secs": round(time.time() - t0, 1), "dead": dead, "stopped": guard.stopped,
+            "thu": day.weekday() == 3, "full": full}
+    raw = gzip.compress("\n".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + done).encode("utf-8"), 6, mtime=0)
+    stored = False
+    for attempt in range(3):
+        try:
+            stored = store_request(cfg, "PUT", f"raw/{day_text}/daily.jsonl.gz", raw)[0] in (200, 201)
+            if stored:
+                break
+        except Exception:
+            time.sleep(1 + attempt)
+    print(f"daily: pages={len(done)} ok={ok} skipped={skipped} dead={dead} errors={errs} stopped={guard.stopped} "
+          f"bytes={len(raw)} secs={meta['secs']} stored={stored}")
+    if guard.stopped:
+        print(f"::warning::daily pass stopped after {guard.hits} answers 429/403")
+
+
 # ---------- run ----------
 def main():
     t0 = time.time()
@@ -256,6 +396,11 @@ def main():
             store_request(cfg, "PUT", "status/last.json", json.dumps(meta).encode())
         except Exception:
             pass
+    if mode == "close" and stored and os.environ.get("AF_DAILY", "0") == "1":   # after the close file; never changes the result
+        try:
+            run_daily(cfg, keys, isins, day, root, workers)
+        except Exception as e:
+            print(f"::warning::daily pass failed: {type(e).__name__}")
     if ok == 0:
         print(f"::error::ALL SOURCES DOWN slot={slot}: pages={len(recs)} ok=0 errors={errs}")
     return 0 if stored and ok >= 0.7 * len(recs) else 1
