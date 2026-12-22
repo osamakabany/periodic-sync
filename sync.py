@@ -324,6 +324,198 @@ def run_daily(cfg, keys, isins, day_text, root, workers):
         print(f"::warning::daily pass stopped after {guard.hits} answers 429/403")
 
 
+# ---------- hot trades (switch HOT_TRADES=1, tick mode only; default off) ----------
+# The trades endpoint returns the last HOT_WINDOW trades only, so one pull per slot loses trades of busy keys. After the slot file is
+# stored, keep pulling those keys until the next slot takes over and store the trades the slot file does not hold in a second object,
+# raw/<day>/h<slot>.jsonl.gz: one record p="b" per key, body = JSON list of the distinct trades by ticket, original fields unchanged.
+HOT_WINDOW = 50       # trades in one answer
+HOT_TARGET = 20       # expected new trades before a key is pulled again
+HOT_MIN_S = 20        # never sooner than this (the site refreshes about every 20 s)
+HOT_SLOW_S = 300      # a key that needs longer than this for HOT_TARGET trades is left to the slot pass
+HOT_MW_S = 150        # second read of the market list, this long after the run started
+HOT_LAG_S = 600       # the market list is about 10 minutes behind the market
+
+
+def trade_rows(body):
+    """Trade dicts of one answer that carry a ticket; [] when the body is not a JSON list."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return []
+    return [x for x in data if isinstance(x, dict) and x.get("TICKET_NUMBER")] if isinstance(data, list) else []
+
+
+def window_rate(rows):
+    """Trades per second inside one answer; 0 with fewer than two readable times."""
+    ts = []
+    for x in rows:
+        try:
+            ts.append(dt.datetime.fromisoformat(str(x.get("EXEC_TIME"))[:19]))
+        except ValueError:
+            pass
+    return (len(ts) - 1) / max((max(ts) - min(ts)).total_seconds(), 1.0) if len(ts) > 1 else 0.0
+
+
+def trade_totals(body):
+    """key (lower case) -> TOTAL_TRADES of the market list."""
+    j = json.loads(body)
+    out = {}
+    for x in j if isinstance(j, list) else next((v for v in j.values() if isinstance(v, list)), []):
+        code = str(x.get("Reuters") or "").strip().upper()
+        if code.endswith(".CA"):
+            try:
+                out[code[:-3].lower()] = float(x.get("TOTAL_TRADES") or 0)
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def session_seconds(now):
+    """Seconds of trading the market list reflects at this moment (open 10:00 Cairo, minus the site delay)."""
+    from zoneinfo import ZoneInfo
+    local = dt.datetime.fromtimestamp(now, ZoneInfo("Africa/Cairo"))
+    return max(60.0, (local - local.replace(hour=10, minute=0, second=0, microsecond=0)).total_seconds() - HOT_LAG_S)
+
+
+class HotKey:
+    def __init__(self, key):
+        self.key, self.rate, self.mw_rate, self.last, self.due = key, 0.0, 0.0, 0.0, float("inf")
+        self.seen, self.new, self.busy = set(), {}, False
+
+    def schedule(self):
+        wait = HOT_TARGET / self.rate if self.rate > 0 else float("inf")
+        self.due = float("inf") if wait >= HOT_SLOW_S else self.last + max(HOT_MIN_S, wait)
+
+    def lost(self, now):
+        """Sort key: trades expected to be beyond the window by now, then expected new trades."""
+        n = self.rate * (now - self.last)
+        return (max(0.0, n - HOT_WINDOW), n)
+
+
+def hot_seed(keys, isins, recs, totals, t0):
+    """State per key from the pages and the market list this run already has. A key without a page in this run (rotation)
+    counts as last pulled one slot ago, so a busy one is pulled early."""
+    states = {k: HotKey(k) for k in keys if isins.get(k.lower())}
+    session = session_seconds(t0)
+    for k, st in states.items():
+        st.rate = st.mw_rate = totals.get(k.lower(), 0.0) / session
+        st.last = t0 - 300
+    for r in recs:
+        st = states.get(r["k"])
+        if st is None or r["p"] != "b" or r["s"] != 200:
+            continue
+        rows = trade_rows(r["b"])
+        st.seen = {str(x["TICKET_NUMBER"]) for x in rows}
+        st.rate = max(window_rate(rows), st.mw_rate)
+        st.last = r["t"]
+    for st in states.values():
+        st.schedule()
+    return states
+
+
+def hot_pull(st, isins, guard):
+    path, param, extra = ENDPOINT["b"]
+    url = f"{API}{path}?{param}={urllib.parse.quote(isins[st.key.lower()], safe='')}{extra}"
+    status, body = fetch(url, timeout=10, no_retry=DAILY_NO_RETRY)
+    if status in (429, 403):
+        guard.hit()
+    return st, status, body
+
+
+def run_hot(cfg, keys, isins, day_text, slot, recs, t0):
+    """Pull the busy keys until HOT_END_S seconds after the run started. Never raises into the caller's exit code."""
+    if not isins or not MW_BODY["b"]:
+        print("hot: skipped, no market list")
+        return
+    start = time.time()
+    end = t0 + float(os.environ.get("HOT_END_S", "285"))
+    spacing = 1.0 / max(0.1, float(os.environ.get("HOT_RPS", "3")))
+    workers = max(1, min(8, int(os.environ.get("HOT_WORKERS", "4"))))
+    totals = trade_totals(MW_BODY["b"])
+    states = hot_seed(keys, isins, recs, totals, t0)
+    guard = Guard(3)
+    requests, ok, errs, next_ok, mw_due, pending = 0, 0, {}, start, t0 + HOT_MW_S, []
+
+    def take(result):
+        nonlocal ok
+        st, status, body = result
+        st.busy, st.last = False, time.time()
+        if status != 200:
+            errs[str(status)] = errs.get(str(status), 0) + 1
+            st.due = st.last + HOT_MIN_S
+            return
+        ok += 1
+        rows = trade_rows(body)
+        for x in rows:
+            ticket = str(x["TICKET_NUMBER"])
+            if ticket not in st.seen:
+                st.seen.add(ticket)
+                st.new[ticket] = x
+        st.rate = max(window_rate(rows), st.mw_rate)
+        st.schedule()
+
+    ex = cf.ThreadPoolExecutor(workers)
+    try:
+        while time.time() < end and not guard.stopped:
+            for f in [f for f in pending if f.done()]:
+                pending.remove(f)
+                take(f.result())
+            now = time.time()
+            if now >= next_ok and len(pending) < workers and not guard.stopped:
+                if now >= mw_due:
+                    mw_due, next_ok, requests = float("inf"), now + spacing, requests + 1
+                    status, body = fetch(API + "marketwatch", timeout=15, no_retry=DAILY_NO_RETRY)
+                    if status in (429, 403):
+                        guard.hit()
+                    if status == 200:
+                        later = trade_totals(body)
+                        for st in states.values():
+                            k = st.key.lower()
+                            st.mw_rate = max(0.0, (later.get(k, 0.0) - totals.get(k, 0.0)) / max(now - t0, 1.0))
+                            if st.mw_rate > st.rate:
+                                st.rate = st.mw_rate
+                                st.schedule()
+                    continue
+                due = [s for s in states.values() if not s.busy and s.due <= now]
+                if due:
+                    st = max(due, key=lambda s: s.lost(now))
+                    st.busy, next_ok, requests = True, now + spacing, requests + 1
+                    if workers == 1:
+                        take(hot_pull(st, isins, guard))
+                    else:
+                        pending.append(ex.submit(hot_pull, st, isins, guard))
+                    continue
+            time.sleep(0.05)
+        for f in pending:
+            take(f.result())
+    finally:
+        ex.shutdown()
+    found = [st for st in states.values() if st.new]
+    trades = sum(len(st.new) for st in found)
+    stored, size = False, 0
+    if found:
+        stamp = int(time.time())
+        meta = {"v": 1, "slot": slot, "mode": "hot", "t0": int(start), "pages": requests, "ok": ok, "errs": errs, "skipped": 0,
+                "fmt": "json", "down": False, "secs": round(time.time() - start, 1), "stopped": guard.stopped}
+        out = [{"p": "b", "k": st.key, "s": 200, "t": stamp,
+                "b": json.dumps([st.new[n] for n in sorted(st.new, reverse=True)], ensure_ascii=False, separators=(",", ":"))}
+               for st in found]
+        raw = gzip.compress("\n".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + out).encode("utf-8"),
+                            6, mtime=0)
+        size = len(raw)
+        for attempt in range(3):
+            try:
+                stored = store_request(cfg, "PUT", f"raw/{day_text}/h{slot}.jsonl.gz", raw)[0] in (200, 201)
+                if stored:
+                    break
+            except Exception:
+                time.sleep(1 + attempt)
+    print(f"hot: requests={requests} ok={ok} errors={errs} keys={len(found)} trades={trades} bytes={size} "
+          f"secs={round(time.time() - start, 1)} stored={stored} stopped={guard.stopped}")
+    if guard.stopped:
+        print(f"::warning::hot loop stopped after {guard.hits} answers 429/403")
+
+
 # ---------- run ----------
 def main():
     t0 = time.time()
@@ -396,6 +588,11 @@ def main():
             store_request(cfg, "PUT", "status/last.json", json.dumps(meta).encode())
         except Exception:
             pass
+    if mode == "tick" and stored and os.environ.get("HOT_TRADES", "0") == "1":   # after the slot file; never changes the result
+        try:
+            run_hot(cfg, keys, isins, day, slot, recs, t0)
+        except Exception as e:
+            print(f"::warning::hot loop failed: {type(e).__name__}")
     if mode == "close" and stored and os.environ.get("AF_DAILY", "0") == "1":   # after the close file; never changes the result
         try:
             run_daily(cfg, keys, isins, day, root, workers)
