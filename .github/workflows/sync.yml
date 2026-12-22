@@ -38,6 +38,7 @@ jobs:
           SRC_KEYS: ${{ secrets.SRC_KEYS }}
           SYNC_BUDGET: "240"   # 2026-12-14: 100 s skipped 35-219 pages in 5 of 11 slots
           SYNC_WORKERS: "10"
+          SYNC_ROTATE: ${{ vars.SYNC_ROTATE || '0' }}   # 0 = the order book of every key at every slot (owner order 2026-12-22); trades of the quiet keys keep alternating
           AF_DAILY: ${{ vars.AF_DAILY || '0' }}   # 1 = per-company daily file after the close file (repository variable)
           HOT_TRADES: ${{ vars.HOT_TRADES || '0' }}   # 1 = after a tick, keep pulling the busy keys until the next slot (repository variable)
           HOT_RPS: ${{ vars.HOT_RPS || '3' }}   # request cap of that loop, per second
