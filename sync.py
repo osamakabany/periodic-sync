@@ -374,7 +374,7 @@ def session_seconds(now):
     """Seconds of trading the market list reflects at this moment (open 10:00 Cairo, minus the site delay)."""
     from zoneinfo import ZoneInfo
     local = dt.datetime.fromtimestamp(now, ZoneInfo("Africa/Cairo"))
-    return max(60.0, (local - local.replace(hour=10, minute=0, second=0, microsecond=0)).total_seconds() - HOT_LAG_S)
+    return (local - local.replace(hour=10, minute=0, second=0, microsecond=0)).total_seconds() - HOT_LAG_S
 
 
 class HotKey:
@@ -398,7 +398,8 @@ def hot_seed(keys, isins, recs, totals, t0):
     states = {k: HotKey(k) for k in keys if isins.get(k.lower())}
     session = session_seconds(t0)
     for k, st in states.items():
-        st.rate = st.mw_rate = totals.get(k.lower(), 0.0) / session
+        if session >= HOT_LAG_S:   # in the first minutes the list still carries the previous session's totals: no day average then
+            st.rate = st.mw_rate = totals.get(k.lower(), 0.0) / session
         st.last = t0 - 300
     for r in recs:
         st = states.get(r["k"])

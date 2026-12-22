@@ -61,6 +61,7 @@ def run(monkeypatch, hot, status=200, mode="tick"):
         return Resp(200, "[]")
 
     monkeypatch.setattr(sync.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(sync.random, "random", lambda: 0.5)   # the jitter moves the fake clock: the same in every run
     monkeypatch.setattr(sync.time, "time", lambda: clock[0])
     monkeypatch.setattr(sync.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
     for k, v in {"S3_ENDPOINT": S3, "S3_BUCKET": "bkt", "S3_KEY_ID": "k", "S3_SECRET": "s", "MODE": mode, "SLOT": "1025",
