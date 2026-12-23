@@ -29,7 +29,7 @@ API = os.environ.get("SRC_API", "https://www.arabfinance.com/api/Feed/")
 ENDPOINT = {"a": ("getMarketDepthPerPrice", "isincode", "&count=1000"), "b": ("symboltrades", "symbolCode", "")}
 
 
-# Extra public endpoints of the same site (mapped 2026-12-14): name -> (path under /api/, every N slots; 1 = every slot).
+# Extra public endpoints of the same site (mapped 2026-12-14): name -> (path under /api/, every N slots; 1 = every slot, 0 = the close run only).
 # Kept raw as records p="x" after the symbol pages; not counted in pages/ok. Static-ish data is fetched every 6th slot (30 min).
 EXTRAS = {
     "egx_indices": ("Feed/egxindicesdetails", 1),
@@ -45,12 +45,53 @@ EXTRAS = {
     "sectors": ("feed/getallsectornames", 6),
     "companies": ("Feed/getCompanyNameIsincodeRueter", 6),
     "calendar_today": ("News/GetCalendarByDate?date={today}", 6),
+    # News pages of the same site (2026-12-23), after the rows above so a slow answer never delays them. The site's own pages send the language as a
+    # boolean (true = Arabic, false = English; RankedNews calls it isarabic). The "lang=en" of news_en above is no language to the site: it answers the
+    # Arabic stream again, so the English latest feed is latest_en. Ranked and trending carry the same articles as the latest feed plus a rank / most-read order.
+    "latest_en": ("Home/latestNews?lang=false&num=10", 6),
+    "ranked_ar": ("Home/RankedNews?isarabic=true&num=10", 6),
+    "ranked_en": ("Home/RankedNews?isarabic=false&num=10", 6),
+    "trending_ar": ("Home/TrendingNews?lang=true&take=10", 6),
+    "trending_en": ("Home/TrendingNews?lang=false&take=10", 6),
 }
+# NewsByCategory, page 1, 12 articles (what the site's own category page asks), in both languages: newscat_<category id>_<ar|en>.
+# The ids are the site's own category list (1 Macroeconomy, 2 Finance & Banking, 3 Real Estate & Tourism, 4 Health & Education, 5 Technology & Telecom,
+# 6 Energy, 7 Automotive & Transportation, 8 Industries, 9 Retail & Consumables, 11 Financial Markets, 12 Startups); there is no 10.
+NEWS_CATEGORIES = (1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12)
+EXTRAS.update({f"newscat_{c}_{lang}": (f"Home/NewsByCategory?lang={flag}&categoryId={c}&page=1&take=12", 6)
+               for lang, flag in (("ar", "true"), ("en", "false")) for c in NEWS_CATEGORIES})
+# Foreign / Arab / Egyptian x individuals / institutions: buy, sell, net, turnover of the LAST session only, with the site's own Update_Date. One answer a day,
+# so a run that is missed loses that session: close run only (every = 0), when the figure is final.
+EXTRAS["investors"] = ("Feed/getAllInvestors", 0)
+# The block deals of the session (ISIN, ticket number, price, volume, value, the site's own deal time). Read once on 2026-12-23 11:01: 41 deals, all of that day, []
+# before the open. One answer a day at the close, when the day's list is complete; the PC importer keys it by the site's ticket number (af_extras.py).
+EXTRAS["block_trades"] = ("Feed/getBlockTrades", 0)
 
 
 def extras_due(slot, mode):
     idx = (int(slot[:2]) * 60 + int(slot[2:])) // 5
-    return [n for n, (_, every) in EXTRAS.items() if mode == "close" or idx % every == 0]
+    return [n for n, (_, every) in EXTRAS.items() if mode == "close" or (every and idx % every == 0)]
+
+
+EXTRA_WORKERS = 4        # the due extra pages are asked 4 at a time (27 news pages one by one would delay the slot file and the hot loop at :00 and :30)
+
+
+def fetch_extras(root, names, today, workers=EXTRA_WORKERS):
+    """The p="x" records of the due extra pages, at most `workers` requests at a time. The records come back in the order of `names`
+    (the order of the slot file does not change); a page that fails, is not JSON or times out is recorded with its status (502 for the last two) and no body."""
+    def one(name):
+        path = EXTRAS[name][0].replace("{today}", today)
+        try:
+            st, body = fetch(root + path, timeout=20)
+            if st == 200:
+                json.loads(body)
+        except Exception:
+            st, body = 502, ""
+        return {"p": "x", "k": name, "s": st, "t": int(time.time()), "b": body if st == 200 else ""}
+    if not names:
+        return []
+    with cf.ThreadPoolExecutor(max(1, min(workers, len(names)))) as ex:
+        return list(ex.map(one, names))
 
 
 # ---------- planning ----------
@@ -205,6 +246,12 @@ DAILY_PAGES = {
 DAILY_CAP = 2_000_000       # bytes of one record body after trimming; larger = stored as s=413 with no body
 DAILY_STOP = 3              # stop the daily pass after this many answers 429 or 403
 DAILY_NO_RETRY = (400, 401, 403, 404, 410, 429)
+# The site sometimes answers 200 with an empty disclosures list for a company that has history (50, 54 and 73 symbols on 2026-12-20, 21 and 22; 49 of the 73 had
+# rows a day or two earlier), and a day's new items are lost when that happens. At the end of the same run each such answer is asked ONCE more, in one pass.
+DISC_RETRY_CAP = 150        # most repeat requests in one run (one per empty answer, never a second round)
+# The calendar window af_calendar.py reads (days back, days ahead): the days-count call per month, then one call per day that has events.
+# The laptop skips af_calendar whenever the cloud daily file is loaded, so the cloud asks for it once a day and the importer stores it (af_company_pages).
+CAL_BACK, CAL_AHEAD, CAL_DAY_CAP, CAL_PAUSE = 3, 30, 45, 1.0     # at most 45 day calls; 1 s between calls, like af_calendar
 
 
 def _day_of(text, fmt):
@@ -277,12 +324,95 @@ def daily_one(job, ctx):
         ctx["guard"].hit()
     if st == 200:
         try:
+            if page == "disclosures" and site_empty(body):     # the site's own answer, judged before the keep rule trims it
+                ctx["empty"].append(key.upper())
             body = trim_body(body, spec, ctx["day"], ctx["full"])
             if len(body.encode("utf-8")) > DAILY_CAP:
                 st, body = 413, ""
         except Exception:
             st, body = 502, ""
     return {"p": "d", "k": f"{page}:{key.upper()}", "s": st, "t": int(t), "b": body if st == 200 else ""}
+
+
+def rows_in(data):
+    """Records in a page answer: a list is its length, an object is the length of its lists (the disclosures sections)."""
+    if isinstance(data, list):
+        return len(data)
+    if isinstance(data, dict):
+        return sum(len(v) for v in data.values() if isinstance(v, list))
+    return 0
+
+
+def site_empty(body):
+    """True when a 200 answer holds no record (an empty object or list, or sections that are all empty). A long body cannot be empty."""
+    if len(body) > 4000:
+        return False
+    try:
+        return rows_in(json.loads(body)) == 0
+    except ValueError:
+        return False
+
+
+def retry_empty_disclosures(recs, ctx, ex):
+    """One more request, in one pass, for each disclosures answer that came back 200 and empty (at most DISC_RETRY_CAP). A retry that returns
+    rows replaces the first answer in recs; one that does not leaves it. Returns the counts that go into the run record."""
+    empties = sorted(set(ctx["empty"]))
+    out = {"disc_empty": len(empties), "disc_retry": 0, "disc_filled": 0, "disc_still_empty": len(empties)}
+    if not empties or ctx["guard"].stopped or time.time() > ctx["deadline"]:
+        return out
+    where = {r["k"]: i for i, r in enumerate(recs)}
+    ctx["empty"] = []        # the repeat records what is still empty
+    again = list(ex.map(lambda k: daily_one(("disclosures", k), ctx), empties[:DISC_RETRY_CAP]))
+    still = set(ctx["empty"])
+    out["disc_retry"] = sum(1 for r in again if r["s"] != -1)
+    for r in again:
+        if r["s"] == 200 and r["k"].split(":", 1)[1] not in still and r["k"] in where:
+            recs[where[r["k"]]] = r
+            out["disc_filled"] += 1
+    out["disc_still_empty"] = len(empties) - out["disc_filled"]
+    return out
+
+
+def calendar_records(root, day, ctx):
+    """Records p="d" of the calendar window [day - CAL_BACK, day + CAL_AHEAD]: calendar_days:<YYYY-MM> (the days-count answer of each month of the window)
+    and calendar:<YYYY-MM-DD> (the events of each day that has some, at most CAL_DAY_CAP). Stops at the first 403/429, when the guard has stopped or after the deadline.
+    Returns (records, calls). The importer (af_company_pages) already stores these through af_calendar.parse_events."""
+    first, last = day - dt.timedelta(days=CAL_BACK), day + dt.timedelta(days=CAL_AHEAD)
+    recs, calls, stop = [], [0], [False]
+
+    def one(kind, key, path):
+        if stop[0] or ctx["guard"].stopped or time.time() > ctx["deadline"]:
+            return None
+        if calls[0]:
+            time.sleep(CAL_PAUSE)
+        calls[0] += 1
+        t = int(time.time())
+        st, body = fetch(root + path, timeout=30, no_retry=DAILY_NO_RETRY)
+        if st in (429, 403):
+            ctx["guard"].hit()
+            stop[0] = True        # the first refusal ends the calendar pass, like af_calendar.py
+        if st == 200:
+            try:
+                json.loads(body)
+            except ValueError:
+                st, body = 502, ""
+        recs.append({"p": "d", "k": f"{kind}:{key}", "s": st, "t": t, "b": body if st == 200 else ""})
+        return json.loads(body) if st == 200 else None
+
+    days, y, m = [], first.year, first.month
+    while (y, m) <= (last.year, last.month):
+        body = one("calendar_days", f"{y}-{m:02d}", f"News/GetCalendarDaysCount?year={y}&month={m}")
+        for x in body if isinstance(body, list) else []:
+            try:
+                d = dt.datetime.strptime(str(x["day"]), "%d-%m-%Y").date()
+                if int(x.get("numOfNews") or 0) > 0 and first <= d <= last:
+                    days.append(d)
+            except (TypeError, ValueError, KeyError, AttributeError):
+                continue
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    for d in sorted(days)[:CAL_DAY_CAP]:
+        one("calendar", d.isoformat(), f"News/GetCalendarByDate?date={d.isoformat()}")
+    return recs, calls[0]
 
 
 def run_daily(cfg, keys, isins, day_text, root, workers):
@@ -296,9 +426,10 @@ def run_daily(cfg, keys, isins, day_text, root, workers):
     jobs, dead = daily_jobs(keys, isins, day)
     guard = Guard(max(1, int(os.environ.get("AF_DAILY_STOP", DAILY_STOP))))
     ctx = {"guard": guard, "deadline": t0 + float(os.environ.get("AF_DAILY_BUDGET", "600")), "isins": isins,
-           "root": root, "day": day, "full": full}
+           "root": root, "day": day, "full": full, "empty": []}
     with cf.ThreadPoolExecutor(workers) as ex:
         recs = list(ex.map(lambda j: daily_one(j, ctx), jobs))
+        retry = retry_empty_disclosures(recs, ctx, ex)       # one more request for each disclosures answer that came back empty
     done = [r for r in recs if r["s"] != -1]
     skipped = len(recs) - len(done)
     errs = {}
@@ -306,10 +437,11 @@ def run_daily(cfg, keys, isins, day_text, root, workers):
         if r["s"] != 200:
             errs[str(r["s"])] = errs.get(str(r["s"]), 0) + 1
     ok = sum(1 for r in done if r["s"] == 200)
+    cal, cal_calls = calendar_records(root, day, ctx)          # after the company pages; pages / ok / errs above count the company pages only
     meta = {"v": 1, "slot": "close", "mode": "daily", "t0": int(t0), "pages": len(done), "ok": ok, "errs": errs, "skipped": skipped,
             "fmt": "json", "down": ok == 0, "secs": round(time.time() - t0, 1), "dead": dead, "stopped": guard.stopped,
-            "thu": day.weekday() == 3, "full": full}
-    raw = gzip.compress("\n".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + done).encode("utf-8"), 6, mtime=0)
+            "thu": day.weekday() == 3, "full": full, **retry, "cal_calls": cal_calls, "cal_ok": sum(1 for r in cal if r["s"] == 200)}
+    raw = gzip.compress("\n".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + done + cal).encode("utf-8"), 6, mtime=0)
     stored = False
     for attempt in range(3):
         try:
@@ -320,6 +452,8 @@ def run_daily(cfg, keys, isins, day_text, root, workers):
             time.sleep(1 + attempt)
     print(f"daily: pages={len(done)} ok={ok} skipped={skipped} dead={dead} errors={errs} stopped={guard.stopped} "
           f"bytes={len(raw)} secs={meta['secs']} stored={stored}")
+    print(f"daily: disclosures empty={retry['disc_empty']} retried={retry['disc_retry']} filled={retry['disc_filled']} still_empty={retry['disc_still_empty']}; "
+          f"calendar calls={cal_calls} ok={meta['cal_ok']}")
     if guard.stopped:
         print(f"::warning::daily pass stopped after {guard.hits} answers 429/403")
 
@@ -561,15 +695,7 @@ def main():
     extra = [{"p": "m", "k": "*", "s": 200, "t": int(t0), "b": MW_BODY["b"]}] if MW_BODY["b"] else []   # not counted in pages/ok
     root = API.rsplit("Feed/", 1)[0] if API.endswith("Feed/") else "https://www.arabfinance.com/api/"
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).strftime("%Y-%m-%d")
-    for name in extras_due(slot, mode):
-        path = EXTRAS[name][0].replace("{today}", today)
-        try:
-            st, body = fetch(root + path, timeout=20)
-            if st == 200:
-                json.loads(body)
-        except Exception:
-            st, body = 502, ""
-        extra.append({"p": "x", "k": name, "s": st, "t": int(time.time()), "b": body if st == 200 else ""})
+    extra += fetch_extras(root, extras_due(slot, mode), today)      # 4 at a time, same order as before
     lines = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + recs + extra]
     raw = gzip.compress("\n".join(lines).encode("utf-8"), 6, mtime=0)
     name = "close" if mode == "close" else slot
