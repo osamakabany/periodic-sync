@@ -83,7 +83,8 @@ def fetch_extras(root, names, today, workers=EXTRA_WORKERS, guard=None):
     """The p="x" records of the due extra pages, at most `workers` requests at a time. The records come back in the order of `names`
     (the order of the slot file does not change); a page that fails, is not JSON or times out is recorded with its status (502 for the last two) and no body.
     The first answer 401/403/429 stops the pass (requests already in flight finish); a page that was not asked has no record.
-    The close-only pages are asked first: they serve one session only."""
+    The close-only pages are asked first: they serve one session only. block_trades leads them: it can be read on its own day only, while a refused or
+    failed investors page is still asked until the next session ends."""
     guard = guard or Guard(1)
 
     def one(name):
@@ -101,7 +102,7 @@ def fetch_extras(root, names, today, workers=EXTRA_WORKERS, guard=None):
         return {"p": "x", "k": name, "s": st, "t": int(time.time()), "b": body if st == 200 else ""}
     if not names:
         return []
-    order = sorted(names, key=lambda n: EXTRAS[n][1] != 0)
+    order = sorted(names, key=lambda n: (EXTRAS[n][1] != 0, n != "block_trades"))
     with cf.ThreadPoolExecutor(max(1, min(workers, len(names)))) as ex:
         got = dict(zip(order, ex.map(one, order)))
     return [got[n] for n in names if got[n]]
@@ -119,9 +120,26 @@ def next_session(day):
     return f"{d:%Y%m%d}"
 
 
+def expired(missed, day):
+    """True when `day` is past the next session after `missed` (by the weekday rule, which knows no holidays)."""
+    try:
+        return day > next_session(missed)
+    except ValueError:
+        return True
+
+
+def held_day(rec):
+    """The session (YYYYMMDD) a page answer says it holds (its Update_Date); "" when it says none."""
+    try:
+        held = str(json.loads(rec["b"])["Update_Date"])[:10].replace("-", "")
+    except Exception:
+        return ""
+    return held if re.fullmatch(r"\d{8}", held) else ""
+
+
 def load_pending(cfg, day):
     """(the file as read, the pages still to ask). The block-trade list holds the current session only, so an older one is reported and dropped;
-    investors are asked until the end of the next trading session, then reported and dropped."""
+    investors stay until next_pending has read them or given them up."""
     try:
         data = dict(json.loads(store_request(cfg, "GET", PENDING_OBJECT)[1].decode("utf-8")))
         pending = {n: str(d) for n, d in data.items() if n in EXTRAS and EXTRAS[n][1] == 0 and re.fullmatch(r"\d{8}", str(d))}
@@ -134,13 +152,6 @@ def load_pending(cfg, day):
         return {}, {}
     if pending.get("block_trades", day) != day:
         print(f"::warning::block_trades of {pending.pop('block_trades')} are lost: the site lists the current session only")
-    for name, missed in list(pending.items()):
-        try:
-            expired = day > next_session(missed)
-        except ValueError:
-            expired = True
-        if expired:
-            print(f"::warning::{name} of {pending.pop(name)} are lost: not read by the end of the next session")
     return data, pending
 
 
@@ -158,25 +169,30 @@ def extras_with_retry(root, names, today, guard):
 
 
 def next_pending(pending, asked, recs, day, mode):
-    """The pending list after this run. A page that failed waits for the next run (a close run that fails stores its own day, the newest session); a later answer that no longer holds the missed day is reported."""
+    """The pending list after this run. A page that failed waits for the next run (a close run that fails stores its own day, the newest session); a later
+    answer that no longer holds the missed day is reported. An answer whose Update_Date is older than the wanted session is not that session: it waits too.
+    Past the next session (expired) a page is asked one last time, because a holiday may have left the missed day on it, and then dropped with a warning."""
     out = dict(pending)
     answers = {r["k"]: r for r in recs if r["s"] == 200}
     for name in close_only(asked):
         missed = out.pop(name, None)
         rec = answers.get(name)
-        if rec is None:
-            if mode == "close" and missed and missed != day:
+        want = day if mode == "close" else missed
+        held = held_day(rec) if rec else ""
+        if rec is None or (held and want and held < want):
+            if mode != "close" and missed and expired(missed, day):
+                print(f"::warning::{name} of {missed} are lost: not read by the end of the next session, asked one last time")
+                continue
+            if mode == "close" and missed and missed != day and held != missed:
                 print(f"::warning::{name} of {missed} are lost: a newer session has closed")
                 missed = None
-            print(f"::warning::{name} of {missed or day} not read; the next run asks again")
-            out[name] = missed or day
-        elif missed and missed != day:
-            try:
-                held = str(json.loads(rec["b"])["Update_Date"])[:10].replace("-", "")
-            except Exception:
-                held = ""
-            if held != missed:
-                print(f"::warning::{name} of {missed} are lost: the page now holds another session")
+            elif mode == "close" and held == missed:
+                missed = None                       # the older missed session was read just now; today's is still to come
+            why = f"the page still holds {held}" if held else "no answer"
+            print(f"::warning::{name} of {want or day} not read ({why}); the next run asks again")
+            out[name] = want or day
+        elif missed and missed != day and held != missed:
+            print(f"::warning::{name} of {missed} are lost: the page now holds another session")
     return out
 
 
@@ -464,10 +480,11 @@ def calendar_records(root, day, ctx):
     and calendar:<YYYY-MM-DD> (the events of each day that has some, at most CAL_DAY_CAP). Stops at the first 403/429, when the guard has stopped or after the deadline.
     Returns (records, calls). The importer (af_company_pages) already stores these through af_calendar.parse_events."""
     first, last = day - dt.timedelta(days=CAL_BACK), day + dt.timedelta(days=CAL_AHEAD)
-    recs, calls, stop = [], [0], [False]
+    recs, calls, stop, unasked = [], [0], [False], [0]
 
     def one(kind, key, path):
         if stop[0] or ctx["guard"].stopped or time.time() > ctx["deadline"]:
+            unasked[0] += 1
             return None
         if calls[0]:
             time.sleep(CAL_PAUSE)
@@ -498,6 +515,9 @@ def calendar_records(root, day, ctx):
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
     for d in sorted(days)[:CAL_DAY_CAP]:
         one("calendar", d.isoformat(), f"News/GetCalendarByDate?date={d.isoformat()}")
+    failed, over = sum(1 for r in recs if r["s"] != 200), max(0, len(days) - CAL_DAY_CAP)
+    if failed or unasked[0] or over:       # the PC skips its own calendar pull when the daily file exists: a gap here must be said
+        print(f"::warning::calendar incomplete: failed={failed} not_asked={unasked[0]} over_cap={over}")
     return recs, calls[0]
 
 
@@ -507,7 +527,7 @@ def run_daily(cfg, keys, isins, day_text, root, workers):
     day = dt.datetime.strptime(day_text, "%Y%m%d").date()
     full = os.environ.get("AF_DAILY_FULL", "0") == "1"
     if not isins:
-        print("daily: skipped, no market list")
+        print("::warning::daily pass skipped, no market list: no company pages, disclosures or calendar")
         return
     jobs, dead = daily_jobs(keys, isins, day)
     guard = Guard(max(1, int(os.environ.get("AF_DAILY_STOP", DAILY_STOP))))
@@ -540,6 +560,11 @@ def run_daily(cfg, keys, isins, day_text, root, workers):
           f"bytes={len(raw)} secs={meta['secs']} stored={stored}")
     print(f"daily: disclosures empty={retry['disc_empty']} retried={retry['disc_retry']} filled={retry['disc_filled']} still_empty={retry['disc_still_empty']}; "
           f"calendar calls={cal_calls} ok={meta['cal_ok']}")
+    disc_bad = sum(1 for r in recs if r["k"].startswith("disclosures:") and r["s"] != 200)
+    if disc_bad or retry["disc_still_empty"]:
+        print(f"::warning::disclosures incomplete: failed_or_not_asked={disc_bad} still_empty={retry['disc_still_empty']}")
+    if not stored:
+        print("::warning::daily file not stored")
     if guard.stopped:
         print(f"::warning::daily pass stopped after {guard.hits} answers 429/403")
 
@@ -784,7 +809,7 @@ def main():
     as_read, pending = load_pending(cfg, day)
     due = extras_due(slot, mode)
     # a tick asks a missed page every 30 minutes, after all the others and without the repeat, so a page that stays refused starves nothing
-    late = [n for n in pending if n not in due] if int(slot[2:]) % 30 == 0 else []
+    late = [n for n, missed in pending.items() if n not in due and (int(slot[2:]) % 30 == 0 or expired(missed, day))]
     guard = Guard(1)
     if mw_status in REFUSED or any(r["s"] in REFUSED for r in recs):   # the source refused already: ask it for nothing more
         guard.hit()
@@ -792,6 +817,9 @@ def main():
     pages_x += fetch_extras(root, late, today, guard=guard)
     due += late
     extra += pages_x
+    for r in pages_x:
+        if r["k"] == "investors" and r["s"] == 200:    # the site lags the market: the log keeps what it said it held, to compare with a later read
+            print(f"investors: the page holds session {held_day(r) or 'unknown'}")
     read = {r["k"] for r in pages_x if r["s"] == 200}
     missed = [n for n in close_only(due) if n not in read]
     if missed:

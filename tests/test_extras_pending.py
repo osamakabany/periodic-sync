@@ -89,8 +89,8 @@ def test_a_page_that_stays_refused_expires_after_the_next_session_and_is_reporte
         if asked:                                                                              # asked last: nothing else is starved
             assert "getAllInvestors" in urls[-1] and any("egxindicesdetails" in u for u in urls)
         assert lost not in capsys.readouterr().out
-    _, urls = run(monkeypatch, store, "20261227", "tick", broken=bad, code=403)                # Sunday: given up
-    assert lost in capsys.readouterr().out and not any("getAllInvestors" in u for u in urls)
+    _, urls = run(monkeypatch, store, "20261227", "tick", broken=bad, code=403)                # Sunday: asked one last time, then given up
+    assert lost in capsys.readouterr().out and sum("getAllInvestors" in u for u in urls) == 1
     assert json.loads(store[sync.PENDING_OBJECT]) == {}
     run(monkeypatch, store, "20261228", "tick", broken=bad, code=403)
     assert lost not in capsys.readouterr().out

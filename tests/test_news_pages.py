@@ -76,4 +76,4 @@ def test_the_first_refusal_stops_the_extra_pages(monkeypatch):
         monkeypatch.setattr(sync, "fetch", fake_fetch)
         names = sync.extras_due("1445", "close")
         recs = sync.fetch_extras("https://x/api/", names, "2026-12-23", workers=1)
-        assert len(asked) == 1 and [(r["k"], r["s"]) for r in recs] == [("investors", code)]
+        assert len(asked) == 1 and [(r["k"], r["s"]) for r in recs] == [("block_trades", code)]
