@@ -111,21 +111,37 @@ def close_only(names):
     return [n for n in names if EXTRAS[n][1] == 0]
 
 
+def next_session(day):
+    """The trading day after `day` (YYYYMMDD): Sunday to Thursday. Holidays are not known here."""
+    d = dt.datetime.strptime(day, "%Y%m%d").date() + dt.timedelta(days=1)
+    while d.weekday() in (4, 5):
+        d += dt.timedelta(days=1)
+    return f"{d:%Y%m%d}"
+
+
 def load_pending(cfg, day):
-    """The close-only pages an earlier run could not read. The block-trade list holds the current session only, so an older one is reported and dropped."""
+    """(the file as read, the pages still to ask). The block-trade list holds the current session only, so an older one is reported and dropped;
+    investors are asked until the end of the next trading session, then reported and dropped."""
     try:
-        data = json.loads(store_request(cfg, "GET", PENDING_OBJECT)[1].decode("utf-8"))
-        pending = {n: str(d) for n, d in data.items() if n in EXTRAS and EXTRAS[n][1] == 0}
+        data = dict(json.loads(store_request(cfg, "GET", PENDING_OBJECT)[1].decode("utf-8")))
+        pending = {n: str(d) for n, d in data.items() if n in EXTRAS and EXTRAS[n][1] == 0 and re.fullmatch(r"\d{8}", str(d))}
     except urllib.error.HTTPError as e:
         if e.code != 404:
             print(f"::warning::pending extras unreadable: http={e.code}")
-        return {}
+        return {}, {}
     except Exception as e:
         print(f"::warning::pending extras unreadable: {type(e).__name__}")
-        return {}
+        return {}, {}
     if pending.get("block_trades", day) != day:
         print(f"::warning::block_trades of {pending.pop('block_trades')} are lost: the site lists the current session only")
-    return pending
+    for name, missed in list(pending.items()):
+        try:
+            expired = day > next_session(missed)
+        except ValueError:
+            expired = True
+        if expired:
+            print(f"::warning::{name} of {pending.pop(name)} are lost: not read by the end of the next session")
+    return data, pending
 
 
 def extras_with_retry(root, names, today, guard):
@@ -762,13 +778,16 @@ def main():
     extra = [{"p": "m", "k": "*", "s": 200, "t": int(t0), "b": MW_BODY["b"]}] if MW_BODY["b"] else []   # not counted in pages/ok
     root = API.rsplit("Feed/", 1)[0] if API.endswith("Feed/") else "https://www.arabfinance.com/api/"
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).strftime("%Y-%m-%d")
-    pending = load_pending(cfg, day)
+    as_read, pending = load_pending(cfg, day)
     due = extras_due(slot, mode)
-    due += [n for n in pending if n not in due]
+    # a tick asks a missed page every 30 minutes, after all the others and without the repeat, so a page that stays refused starves nothing
+    late = [n for n in pending if n not in due] if int(slot[2:]) % 30 == 0 else []
     guard = Guard(1)
     if mw_status in REFUSED or any(r["s"] in REFUSED for r in recs):   # the source refused already: ask it for nothing more
         guard.hit()
     pages_x = extras_with_retry(root, due, today, guard)      # 4 at a time, same order as before
+    pages_x += fetch_extras(root, late, today, guard=guard)
+    due += late
     extra += pages_x
     read = {r["k"] for r in pages_x if r["s"] == 200}
     missed = [n for n in close_only(due) if n not in read]
@@ -791,7 +810,7 @@ def main():
     print(f"pages={len(recs)} ok={ok} skipped={skipped} errors={errs} bytes={len(raw)} fetch_s={fetch_secs} "
           f"total_s={round(time.time() - t0, 1)} stored={stored}")
     left = next_pending(pending, due, pages_x if stored else [], day)   # nothing counts as read before the file is stored
-    if left != pending or missed:
+    if left != as_read:
         try:
             store_request(cfg, "PUT", PENDING_OBJECT, json.dumps(left).encode())
         except Exception as e:
@@ -813,7 +832,7 @@ def main():
             print(f"::warning::daily pass failed: {type(e).__name__}")
     if ok == 0:
         print(f"::error::ALL SOURCES DOWN slot={slot}: pages={len(recs)} ok=0 errors={errs}")
-    return 0 if stored and ok >= 0.7 * len(recs) and not missed else 1   # a missed close-only page turns the run red
+    return 0 if stored and ok >= 0.7 * len(recs) and not (missed and mode == "close") else 1   # a close-only page missed at the close turns that run red
 
 
 if __name__ == "__main__":

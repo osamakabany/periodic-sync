@@ -26,7 +26,7 @@ class Resp:
         return False
 
 
-def run(monkeypatch, store, day, mode, broken=(), update_date="2026-12-23T14:29:58+02:00"):
+def run(monkeypatch, store, day, mode, broken=(), update_date="2026-12-23T14:29:58+02:00", code=500, slot=None, sleeps=None):
     urls = []
 
     def fake(req, timeout=None):
@@ -41,7 +41,7 @@ def run(monkeypatch, store, day, mode, broken=(), update_date="2026-12-23T14:29:
             raise urllib.error.HTTPError(url, 404, "", {}, None)
         urls.append(url)
         if any(b in url for b in broken):
-            raise urllib.error.HTTPError(url, 500, "", {}, None)
+            raise urllib.error.HTTPError(url, code, "", {}, None)
         if url.endswith("/marketwatch"):
             return Resp(MW.encode())
         if "getAllInvestors" in url:
@@ -49,9 +49,9 @@ def run(monkeypatch, store, day, mode, broken=(), update_date="2026-12-23T14:29:
         return Resp(b"[]")
 
     monkeypatch.setattr(sync.urllib.request, "urlopen", fake)
-    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None if sleeps is None else sleeps.append(s))
     for k, v in {"S3_ENDPOINT": S3, "S3_BUCKET": "bkt", "S3_KEY_ID": "k", "S3_SECRET": "s", "SRC_KEYS": "COMI",
-                 "MODE": mode, "SLOT": "1000" if mode == "tick" else "1445", "DAY": day}.items():
+                 "MODE": mode, "SLOT": slot or ("1000" if mode == "tick" else "1445"), "DAY": day}.items():
         monkeypatch.setenv(k, v)
     return sync.main(), urls
 
@@ -76,3 +76,29 @@ def test_what_cannot_be_read_back_is_said(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "block_trades of 20261223 are lost" in out and "investors of 20261223 are lost" in out
     assert not any("getBlockTrades" in u for u in urls) and json.loads(store[sync.PENDING_OBJECT]) == {}
+
+
+def test_a_page_that_stays_refused_expires_after_the_next_session_and_is_reported_once(monkeypatch, capsys):
+    store, bad, lost = {}, ("getAllInvestors",), "investors of 20261223 are lost"
+    rc, _ = run(monkeypatch, store, "20261223", "close", broken=bad, code=403)                 # Wednesday: missed
+    assert rc == 1 and lost not in capsys.readouterr().out
+    for slot, asked in (("1000", 1), ("1005", 0), ("1030", 1)):                                # Thursday: every 30 min only
+        sleeps = []
+        rc, urls = run(monkeypatch, store, "20261224", "tick", broken=bad, code=403, slot=slot, sleeps=sleeps)
+        assert rc == 0 and sum("getAllInvestors" in u for u in urls) == asked and sync.EXTRA_RETRY_WAIT not in sleeps
+        if asked:                                                                              # asked last: nothing else is starved
+            assert "getAllInvestors" in urls[-1] and any("egxindicesdetails" in u for u in urls)
+        assert lost not in capsys.readouterr().out
+    _, urls = run(monkeypatch, store, "20261227", "tick", broken=bad, code=403)                # Sunday: given up
+    assert lost in capsys.readouterr().out and not any("getAllInvestors" in u for u in urls)
+    assert json.loads(store[sync.PENDING_OBJECT]) == {}
+    run(monkeypatch, store, "20261228", "tick", broken=bad, code=403)
+    assert lost not in capsys.readouterr().out
+
+
+def test_a_stale_block_trades_entry_is_removed_and_reported_once(monkeypatch, capsys):
+    store = {sync.PENDING_OBJECT: json.dumps({"block_trades": "20261223"}).encode()}
+    run(monkeypatch, store, "20261224", "tick")
+    assert "block_trades of 20261223 are lost" in capsys.readouterr().out and json.loads(store[sync.PENDING_OBJECT]) == {}
+    run(monkeypatch, store, "20261227", "tick")
+    assert "are lost" not in capsys.readouterr().out
