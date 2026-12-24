@@ -20,6 +20,8 @@ SESSION = (dt.time(10, 0), dt.time(14, 30))     # Cairo, matches the collector w
 LATE_MIN = 12                                    # newest slot older than this many minutes = missed
 NOT_FOUND_MAX = 0.10                             # 404 share above this = flagged (baseline 22/460 = 4.8%)
 REPEAT_MIN = 30
+EXTRAS_MARKER = "alerts/extras.json"
+EXTRAS_MAX_AGE_H = 96                            # a Thursday close is still reported on Sunday morning
 
 
 def list_slots(cfg, day):
@@ -52,6 +54,33 @@ def evaluate(now, status):
     elif pages and nf / pages > NOT_FOUND_MAX:
         out.append(("404", f"Many 404s: slot {status.get('slot')} pages={pages} ok={ok} 404={nf} ({100 * nf / pages:.0f}%, baseline about 5%)."))
     return out
+
+
+def extras_text(note, sent, now_ts):
+    """The alert text for status/extras_alert.json, or None: no note, an old one, this run already sent, or an alert just sent."""
+    if not note or now_ts - note.get("t", 0) > EXTRAS_MAX_AGE_H * 3600:
+        return None
+    if sent and (sent.get("run") == note.get("t") or now_ts - sent.get("t", 0) < REPEAT_MIN * 60):
+        return None
+    parts = ["the source refused, extra pages were not all asked"] if note.get("refused") else []
+    if note.get("missed"):
+        parts.append("not read: " + ", ".join(note["missed"]))
+    return f"Extra pages, day {note.get('day')} slot {note.get('slot')} ({note.get('mode')}): {'; '.join(parts)}." if parts else None
+
+
+def read_json(cfg, key):
+    try:
+        return json.loads(sync.store_request(cfg, "GET", key)[1])
+    except Exception:
+        return None
+
+
+def alert_extras(cfg, now_ts, run_url):
+    note = read_json(cfg, sync.ALERT_OBJECT)
+    text = extras_text(note, read_json(cfg, EXTRAS_MARKER), now_ts)
+    if text and telegram(f"[EGX] Arab Finance cloud pull: {text} {run_url}".strip()):
+        sync.store_request(cfg, "PUT", EXTRAS_MARKER, json.dumps({"run": note["t"], "t": int(now_ts)}).encode())
+        print("alert sent: extras")
 
 
 def telegram(text):
@@ -93,6 +122,7 @@ def main():
         if telegram(f"[EGX] Arab Finance cloud pull: {text} {run}".strip()):
             sync.store_request(cfg, "PUT", marker, json.dumps({"t": int(now.timestamp()), "text": text}).encode())
             print(f"alert sent: {kind}")
+    alert_extras(cfg, now.timestamp(), run)
     return 0
 
 

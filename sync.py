@@ -108,6 +108,23 @@ def fetch_extras(root, names, today, workers=EXTRA_WORKERS, guard=None):
     return [got[n] for n in names if got[n]]
 
 
+NEWS_PREFIXES = ("news_", "newscat_", "latest_", "ranked_", "trending_")
+ALERT_OBJECT = "status/extras_alert.json"   # the last run whose extra pages were refused or missed at the close; watch.py sends it
+
+
+def switched_off(text):
+    """Extra pages turned off by EXTRAS_OFF (default: none): comma-separated page names, or `news` for every news page."""
+    off = set()
+    for word in (w.strip() for w in text.split(",")):
+        if not word:
+            continue
+        hit = [n for n in EXTRAS if n == word or (word == "news" and n.startswith(NEWS_PREFIXES))]
+        if not hit:
+            print(f"::warning::EXTRAS_OFF: unknown page '{word}', nothing switched off for it")
+        off.update(hit)
+    return off
+
+
 def close_only(names):
     return [n for n in names if EXTRAS[n][1] == 0]
 
@@ -807,9 +824,12 @@ def main():
     root = API.rsplit("Feed/", 1)[0] if API.endswith("Feed/") else "https://www.arabfinance.com/api/"
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).strftime("%Y-%m-%d")
     as_read, pending = load_pending(cfg, day)
-    due = extras_due(slot, mode)
+    off = switched_off(os.environ.get("EXTRAS_OFF", ""))
+    if off:
+        print(f"{'::warning::' if mode == 'close' else ''}extra pages switched off (EXTRAS_OFF): {len(off)}")
+    due = [n for n in extras_due(slot, mode) if n not in off]
     # a tick asks a missed page every 30 minutes, after all the others and without the repeat, so a page that stays refused starves nothing
-    late = [n for n, missed in pending.items() if n not in due and (int(slot[2:]) % 30 == 0 or expired(missed, day))]
+    late = [n for n, missed in pending.items() if n not in due and n not in off and (int(slot[2:]) % 30 == 0 or expired(missed, day))]
     guard = Guard(1)
     if mw_status in REFUSED or any(r["s"] in REFUSED for r in recs):   # the source refused already: ask it for nothing more
         guard.hit()
@@ -846,6 +866,12 @@ def main():
             store_request(cfg, "PUT", PENDING_OBJECT, json.dumps(left).encode())
         except Exception as e:
             print(f"::warning::pending extras not saved: {type(e).__name__}")
+    if stored and (guard.stopped or (missed and mode == "close")):   # kept until the next such run: a later slot does not overwrite it
+        note = {"t": int(t0), "day": day, "slot": slot, "mode": mode, "refused": guard.stopped, "missed": missed}
+        try:
+            store_request(cfg, "PUT", ALERT_OBJECT, json.dumps(note).encode())
+        except Exception as e:
+            print(f"::warning::extras alert not saved: {type(e).__name__}")
     if stored:   # status survives the PC draining raw/ (the watcher reads this, not the slot list)
         try:
             store_request(cfg, "PUT", "status/last.json", json.dumps(meta).encode())

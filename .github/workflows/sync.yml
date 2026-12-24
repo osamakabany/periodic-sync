@@ -42,6 +42,7 @@ jobs:
           AF_DAILY: ${{ vars.AF_DAILY || '0' }}   # 1 = per-company daily file after the close file (repository variable)
           HOT_TRADES: ${{ vars.HOT_TRADES || '0' }}   # 1 = after a tick, keep pulling the busy keys until the next slot (repository variable)
           HOT_RPS: ${{ vars.HOT_RPS || '3' }}   # request cap of that loop, per second
+          EXTRAS_OFF: ${{ vars.EXTRAS_OFF || '' }}   # extra pages to stop asking: page names, or `news` (repository variable)
           AF_DAILY_FULL: ${{ vars.AF_DAILY_FULL || '0' }}   # 1 = first run only: no day window on insider/disclosures rows
           S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
           S3_BUCKET: ${{ secrets.S3_BUCKET }}

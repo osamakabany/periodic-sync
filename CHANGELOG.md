@@ -5,6 +5,8 @@
 > Only the lines a commit adds are checked; older lines are history.
 
 ## [Unreleased]
+- [periodic-sync] added: a run whose extra pages were refused, or whose close-only pages were missed at the close, writes status/extras_alert.json and watch.py sends it by Telegram, at any hour of its runs — these runs could stay green, and watch.py read neither the result nor `extras_failed` (2026-12-24)
+- [periodic-sync] added: `EXTRAS_OFF` (repository variable; page names or `news`) stops asking those extra pages — the only way to stop the news, investors or block pages was to revert the merge (2026-12-24)
 - [periodic-sync] fixed: the close run asks block_trades before investors; an investors answer older than the wanted session is kept pending with a warning; a pending investors page past the next session is asked one last time before it is dropped (holidays); incomplete calendar or disclosures, a skipped daily pass and an unstored daily file raise warnings — a refusal on investors could cost the block trades of the day, and these gaps were silent (2026-12-24)
 - [periodic-sync] fixed: a missed investors page is asked by ticks every 30 minutes, last and without the repeat, dropped with one warning after the next trading session, and only a close run turns red for it; a second failed close stores the newer day and names the older one as lost; a stale block_trades entry is removed from the pending file — a page that kept failing never expired and could block every other extra page (2026-12-24)
 - [periodic-sync] fixed: the first answer 401/403/429 stops the extra pages of that run (no retry on 429; none are asked when the market list or a symbol page was already refused) — a refusal did not stop the remaining requests (2026-12-24)
