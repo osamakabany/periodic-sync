@@ -43,7 +43,8 @@ def run(monkeypatch, daily, day=THU, site=None, extra_env=None):
                 return Resp(200, json.dumps({"all": ["COMI", "TALM", "ISPH", "DEAD"], "prio": []}))
             raise urllib.error.HTTPError(url, 404, "", {}, None)
         urls.append(url)
-        st, body = (site(url) if site else None) or (200, "[]")
+        final = json.dumps({"Update_Date": f"{day[:4]}-{day[4:6]}-{day[6:]}T14:29:59+02:00", "Index": []})
+        st, body = (site(url) if site else None) or (200, final if "getAllInvestors" in url else "[]")
         if url.endswith("/marketwatch"):
             st, body = 200, json.dumps(MW)
         if st != 200:

@@ -20,6 +20,7 @@ SESSION = (dt.time(10, 0), dt.time(14, 30))     # Cairo, matches the collector w
 LATE_MIN = 12                                    # newest slot older than this many minutes = missed
 NOT_FOUND_MAX = 0.10                             # 404 share above this = flagged (baseline 22/460 = 4.8%)
 REPEAT_MIN = 30
+NO_CLOSE_FROM = dt.time(15, 15)                  # the close run is dispatched about 14:45
 EXTRAS_MARKER = "alerts/extras.json"
 EXTRAS_MAX_AGE_H = 96                            # a Thursday close is still reported on Sunday morning
 
@@ -65,7 +66,18 @@ def extras_text(note, sent, now_ts):
     parts = ["the source refused, extra pages were not all asked"] if note.get("refused") else []
     if note.get("missed"):
         parts.append("not read: " + ", ".join(note["missed"]))
+    if note.get("not_final"):
+        parts.append(f"investors not final (page stamp {note['not_final']})")
     return f"Extra pages, day {note.get('day')} slot {note.get('slot')} ({note.get('mode')}): {'; '.join(parts)}." if parts else None
+
+
+def close_missing(now, status):
+    """The evening warning when today had runs but no close run: its investors and block trades cannot be read on a later day. None otherwise."""
+    if now.time() < NO_CLOSE_FROM or not status or dt.datetime.fromtimestamp(status.get("t0", 0), CAIRO).date() != now.date():
+        return None
+    if status.get("mode") == "close":
+        return None
+    return f"No close run today: investors of {now:%Y%m%d} and its block trades will be lost unless it is run now."
 
 
 def read_json(cfg, key):
@@ -104,6 +116,9 @@ def main():
         status = None
     slots = [status["slot"]] if status else []
     alerts = evaluate(now, status)
+    late = close_missing(now, status)
+    if late:
+        alerts.append(("noclose", late))
     if os.environ.get("FORCE_TEST") == "true":      # proof that the channel works: one message, no marker, no state change
         alerts = [("test", f"TEST message (watch.py forced): day={day} slots={len(slots)} newest={slots[-1] if slots else None}.")]
     print(f"day={day} slots={len(slots)} newest={slots[-1] if slots else None} alerts={[k for k, _ in alerts]}")

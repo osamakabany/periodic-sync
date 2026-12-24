@@ -3,6 +3,7 @@ name: watch
 on:
   schedule:
     - cron: "*/10 7-12 * * 0-4"
+    - cron: "20 13,15 * * 0-4"      # evening: a close run that was late, not final or missing is said the same day
   workflow_dispatch:
     inputs:
       force_test:

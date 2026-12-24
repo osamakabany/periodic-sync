@@ -58,6 +58,8 @@ def run(monkeypatch, hot, status=200, mode="tick"):
                 if status != 200:
                     raise urllib.error.HTTPError(url, status, "", {}, None)
             return Resp(200, json.dumps(tape(clock[0], url.split("symbolCode=")[1])))
+        if "getAllInvestors" in url:       # a close run waits for the day's final stamp
+            return Resp(200, json.dumps({"Update_Date": f"{DAY[:4]}-{DAY[4:6]}-{DAY[6:]}T14:29:59+02:00", "Index": []}))
         return Resp(200, "[]")
 
     monkeypatch.setattr(sync.urllib.request, "urlopen", fake)
