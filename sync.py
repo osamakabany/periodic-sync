@@ -74,15 +74,26 @@ def extras_due(slot, mode):
 
 
 EXTRA_WORKERS = 4        # the due extra pages are asked 4 at a time (27 news pages one by one would delay the slot file and the hot loop at :00 and :30)
+REFUSED = (401, 403, 429)    # the source saying no: no further extra page is asked in that run
+EXTRA_RETRY_WAIT = 30        # seconds before the one repeat of a failed close-only page
+PENDING_OBJECT = "status/extras_pending.json"   # {page name: day whose figures were not read}; the next run reads it
 
 
-def fetch_extras(root, names, today, workers=EXTRA_WORKERS):
+def fetch_extras(root, names, today, workers=EXTRA_WORKERS, guard=None):
     """The p="x" records of the due extra pages, at most `workers` requests at a time. The records come back in the order of `names`
-    (the order of the slot file does not change); a page that fails, is not JSON or times out is recorded with its status (502 for the last two) and no body."""
+    (the order of the slot file does not change); a page that fails, is not JSON or times out is recorded with its status (502 for the last two) and no body.
+    The first answer 401/403/429 stops the pass (requests already in flight finish); a page that was not asked has no record.
+    The close-only pages are asked first: they serve one session only."""
+    guard = guard or Guard(1)
+
     def one(name):
+        if guard.stopped:
+            return None
         path = EXTRAS[name][0].replace("{today}", today)
         try:
-            st, body = fetch(root + path, timeout=20)
+            st, body = fetch(root + path, timeout=20, no_retry=DAILY_NO_RETRY)
+            if st in REFUSED:
+                guard.hit()
             if st == 200:
                 json.loads(body)
         except Exception:
@@ -90,8 +101,64 @@ def fetch_extras(root, names, today, workers=EXTRA_WORKERS):
         return {"p": "x", "k": name, "s": st, "t": int(time.time()), "b": body if st == 200 else ""}
     if not names:
         return []
+    order = sorted(names, key=lambda n: EXTRAS[n][1] != 0)
     with cf.ThreadPoolExecutor(max(1, min(workers, len(names)))) as ex:
-        return list(ex.map(one, names))
+        got = dict(zip(order, ex.map(one, order)))
+    return [got[n] for n in names if got[n]]
+
+
+def close_only(names):
+    return [n for n in names if EXTRAS[n][1] == 0]
+
+
+def load_pending(cfg, day):
+    """The close-only pages an earlier run could not read. The block-trade list holds the current session only, so an older one is reported and dropped."""
+    try:
+        data = json.loads(store_request(cfg, "GET", PENDING_OBJECT)[1].decode("utf-8"))
+        pending = {n: str(d) for n, d in data.items() if n in EXTRAS and EXTRAS[n][1] == 0}
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            print(f"::warning::pending extras unreadable: http={e.code}")
+        return {}
+    except Exception as e:
+        print(f"::warning::pending extras unreadable: {type(e).__name__}")
+        return {}
+    if pending.get("block_trades", day) != day:
+        print(f"::warning::block_trades of {pending.pop('block_trades')} are lost: the site lists the current session only")
+    return pending
+
+
+def extras_with_retry(root, names, today, guard):
+    """fetch_extras, then one later repeat of the close-only pages that did not answer 200, unless the source has refused."""
+    recs = fetch_extras(root, names, today, guard=guard)
+    ok = {r["k"] for r in recs if r["s"] == 200}
+    failed = [n for n in close_only(names) if n not in ok]
+    if not failed or guard.stopped:
+        return recs
+    time.sleep(EXTRA_RETRY_WAIT)
+    merged = {r["k"]: r for r in recs}
+    merged.update({r["k"]: r for r in fetch_extras(root, failed, today, guard=guard)})
+    return [merged[n] for n in names if n in merged]
+
+
+def next_pending(pending, asked, recs, day):
+    """The pending list after this run. A page that failed waits for the next run; a later answer that no longer holds the missed day is reported."""
+    out = dict(pending)
+    answers = {r["k"]: r for r in recs if r["s"] == 200}
+    for name in close_only(asked):
+        missed = out.pop(name, None)
+        rec = answers.get(name)
+        if rec is None:
+            print(f"::warning::{name} of {missed or day} not read; the next run asks again")
+            out[name] = missed or day
+        elif missed and missed != day:
+            try:
+                held = str(json.loads(rec["b"])["Update_Date"])[:10].replace("-", "")
+            except Exception:
+                held = ""
+            if held != missed:
+                print(f"::warning::{name} of {missed} are lost: the page now holds another session")
+    return out
 
 
 # ---------- planning ----------
@@ -695,7 +762,20 @@ def main():
     extra = [{"p": "m", "k": "*", "s": 200, "t": int(t0), "b": MW_BODY["b"]}] if MW_BODY["b"] else []   # not counted in pages/ok
     root = API.rsplit("Feed/", 1)[0] if API.endswith("Feed/") else "https://www.arabfinance.com/api/"
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).strftime("%Y-%m-%d")
-    extra += fetch_extras(root, extras_due(slot, mode), today)      # 4 at a time, same order as before
+    pending = load_pending(cfg, day)
+    due = extras_due(slot, mode)
+    due += [n for n in pending if n not in due]
+    guard = Guard(1)
+    if mw_status in REFUSED or any(r["s"] in REFUSED for r in recs):   # the source refused already: ask it for nothing more
+        guard.hit()
+    pages_x = extras_with_retry(root, due, today, guard)      # 4 at a time, same order as before
+    extra += pages_x
+    read = {r["k"] for r in pages_x if r["s"] == 200}
+    missed = [n for n in close_only(due) if n not in read]
+    if missed:
+        meta["extras_failed"] = missed
+    if guard.stopped:
+        print(f"::warning::the source refused; {len(due) - len(pages_x)} extra pages not asked")
     lines = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + recs + extra]
     raw = gzip.compress("\n".join(lines).encode("utf-8"), 6, mtime=0)
     name = "close" if mode == "close" else slot
@@ -710,6 +790,12 @@ def main():
             time.sleep(1 + attempt)
     print(f"pages={len(recs)} ok={ok} skipped={skipped} errors={errs} bytes={len(raw)} fetch_s={fetch_secs} "
           f"total_s={round(time.time() - t0, 1)} stored={stored}")
+    left = next_pending(pending, due, pages_x if stored else [], day)   # nothing counts as read before the file is stored
+    if left != pending or missed:
+        try:
+            store_request(cfg, "PUT", PENDING_OBJECT, json.dumps(left).encode())
+        except Exception as e:
+            print(f"::warning::pending extras not saved: {type(e).__name__}")
     if stored:   # status survives the PC draining raw/ (the watcher reads this, not the slot list)
         try:
             store_request(cfg, "PUT", "status/last.json", json.dumps(meta).encode())
@@ -727,7 +813,7 @@ def main():
             print(f"::warning::daily pass failed: {type(e).__name__}")
     if ok == 0:
         print(f"::error::ALL SOURCES DOWN slot={slot}: pages={len(recs)} ok=0 errors={errs}")
-    return 0 if stored and ok >= 0.7 * len(recs) else 1
+    return 0 if stored and ok >= 0.7 * len(recs) and not missed else 1   # a missed close-only page turns the run red
 
 
 if __name__ == "__main__":

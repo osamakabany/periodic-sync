@@ -5,6 +5,8 @@
 > Only the lines a commit adds are checked; older lines are history.
 
 ## [Unreleased]
+- [periodic-sync] fixed: the first answer 401/403/429 stops the extra pages of that run (no retry on 429; none are asked when the market list or a symbol page was already refused) — a refusal did not stop the remaining requests (2026-12-24)
+- [periodic-sync] fixed: a failed investors or block-trades pull is repeated once after 30 s, then said in a warning, in status/last.json (`extras_failed`), by a red run and in status/extras_pending.json, which the next run reads; a block-trade list of an earlier day cannot be read again (the site lists the current session only) and is reported as lost — these failures were silent (2026-12-24)
 - [periodic-sync] changed: the due extra pages of a slot are asked 4 at a time, in the same order in the slot file — the 27 news pages one by one would have delayed the slot file and the hot loop (HOT_TRADES) at :00 and :30 (2026-12-23)
 - [periodic-sync] added: `Feed/getAllInvestors` and `Feed/getBlockTrades` once each in the close run (two requests a day, EXTRAS entries with every = 0) — both pages serve the last session only, so a day we miss is lost; the PC importer stores them (2026-12-23)
 - [periodic-sync] added: the daily run also asks the calendar window (3 days back to 30 ahead: one days-count call per month, then the days with events, at most 45 day calls, 1 s apart, stops at the first 403/429) and puts the answers in daily.jsonl.gz as `calendar_days:<YYYY-MM>` and `calendar:<YYYY-MM-DD>` — the laptop skips its own calendar pull whenever a daily file exists, so no day was stored from 2026-12-17 (2026-12-23)

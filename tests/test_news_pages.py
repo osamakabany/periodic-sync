@@ -53,13 +53,27 @@ def test_due_extras_are_asked_four_at_a_time_in_the_same_order_and_a_failed_page
         if "Home/TrendingNews?lang=true" in url:
             return 200, "not json"                               # an answer that is not JSON
         if "Home/TrendingNews?lang=false" in url:
-            return 429, ""                                       # a refusal keeps its own status
+            return 500, ""                                       # a server error keeps its own status
         return 200, "[1]"
     monkeypatch.setattr(sync, "fetch", fake_fetch)
     recs = sync.fetch_extras("https://x/api/", names, "2026-12-23")
     assert [r["k"] for r in recs] == names and all(r["p"] == "x" for r in recs)          # the order of the slot file is unchanged
     assert 1 < peak[0] <= 4 and sync.EXTRA_WORKERS == 4                                    # in parallel, never more than 4 at once
     by = {r["k"]: r for r in recs}
-    assert [(by[n]["s"], by[n]["b"]) for n in ("ranked_ar", "trending_ar")] == [(502, ""), (502, "")] and (by["trending_en"]["s"], by["trending_en"]["b"]) == (429, "")
+    assert [(by[n]["s"], by[n]["b"]) for n in ("ranked_ar", "trending_ar")] == [(502, ""), (502, "")] and (by["trending_en"]["s"], by["trending_en"]["b"]) == (500, "")
     assert all(r["s"] == 200 and r["b"] == "[1]" for n, r in by.items() if n not in ("ranked_ar", "trending_ar", "trending_en"))
     assert sync.fetch_extras("https://x/api/", [], "2026-12-23") == []
+
+
+def test_the_first_refusal_stops_the_extra_pages(monkeypatch):
+    for code in (401, 403, 429):
+        asked = []
+
+        def fake_fetch(url, timeout=25, no_retry=(), code=code):
+            assert code in no_retry                              # a refusal is never retried
+            asked.append(url)
+            return code, ""
+        monkeypatch.setattr(sync, "fetch", fake_fetch)
+        names = sync.extras_due("1445", "close")
+        recs = sync.fetch_extras("https://x/api/", names, "2026-12-23", workers=1)
+        assert len(asked) == 1 and [(r["k"], r["s"]) for r in recs] == [("investors", code)]
