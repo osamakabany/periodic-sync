@@ -16,7 +16,7 @@ def test_row65_a_refusal_on_investors_does_not_cost_the_block_trades(monkeypatch
 def test_row66_an_older_session_at_the_close_is_not_taken_for_todays(monkeypatch, capsys):
     store = {}
     rc, _ = run(monkeypatch, store, "20261224", "close", update_date="2026-12-23T14:29:58+02:00")
-    assert rc == 0 and "::warning::investors of 20261224 not read (the page still holds 20261223)" in capsys.readouterr().out
+    assert rc == 1 and "::warning::investors of 20261224 not read (the page still holds 20261223)" in capsys.readouterr().out
     assert json.loads(store[sync.PENDING_OBJECT]) == {"investors": "20261224"}
     run(monkeypatch, store, "20261227", "tick", update_date="2026-12-24T14:29:58+02:00")
     assert json.loads(store[sync.PENDING_OBJECT]) == {} and "are lost" not in capsys.readouterr().out

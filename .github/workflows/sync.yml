@@ -22,7 +22,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 18   # close run + daily pass (AF_DAILY=1) about 4-9 min; ticks are bounded by SYNC_BUDGET, with HOT_TRADES=1 about 5 min
+    timeout-minutes: 30   # close run + daily pass (AF_DAILY=1) about 4-9 min, plus up to 12 min waiting for final investor figures; ticks are bounded by SYNC_BUDGET, with HOT_TRADES=1 about 5 min
     steps:
       - uses: actions/checkout@v4
         with:

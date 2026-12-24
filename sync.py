@@ -154,6 +154,40 @@ def held_day(rec):
     return held if re.fullmatch(r"\d{8}", held) else ""
 
 
+INVESTORS_FINAL = "14:29"    # the page's own stamp (Cairo) from which the session's figures are final (2026-12-24: 14:15 at 14:40, 14:29:59 later)
+INVESTORS_READS = 3          # further reads of a page that is not there yet, INVESTORS_WAIT seconds apart (12 minutes in all)
+INVESTORS_WAIT = 240
+
+
+def not_final(rec, day):
+    """The stamp of an investors answer that is not yet `day`'s final figures ("none" when there is no answer or stamp); "" when it is,
+    or when the page already holds a later day."""
+    held = held_day(rec) if rec and rec["s"] == 200 else ""
+    if held > day:
+        return ""
+    stamp = str(json.loads(rec["b"])["Update_Date"]) if held else ""
+    return "" if held == day and stamp[11:16] >= INVESTORS_FINAL else stamp or "none"
+
+
+def final_investors(root, recs, today, day, guard):
+    """Close run: read the investors page again, slowly, until its stamp is final. Returns (records, "" or the stamp it stayed at); the newest
+    answer is kept, marked nf when not final."""
+    best = next((r for r in recs if r["k"] == "investors"), None)
+    if best is None:
+        return recs, ""
+    for _ in range(INVESTORS_READS):
+        if best["s"] != 200 or not not_final(best, day) or guard.stopped:     # a failed page is the retry and pending list's case
+            break
+        time.sleep(INVESTORS_WAIT)
+        for r in fetch_extras(root, ["investors"], today, guard=guard):
+            if r["s"] == 200:
+                best = r
+    left = not_final(best, day) if best["s"] == 200 else ""
+    if left:
+        best = dict(best, nf=1)
+    return [best if r["k"] == "investors" else r for r in recs], left
+
+
 def load_pending(cfg, day):
     """(the file as read, the pages still to ask). The block-trade list holds the current session only, so an older one is reported and dropped;
     investors stay until next_pending has read them or given them up."""
@@ -835,6 +869,12 @@ def main():
         guard.hit()
     pages_x = extras_with_retry(root, due, today, guard)      # 4 at a time, same order as before
     pages_x += fetch_extras(root, late, today, guard=guard)
+    stale = ""
+    if mode == "close":
+        pages_x, stale = final_investors(root, pages_x, today, day, guard)
+        if stale:
+            meta["investors_not_final"] = stale
+            print(f"::warning::investors of {day} are not final (page stamp {stale})")
     due += late
     extra += pages_x
     for r in pages_x:
@@ -866,8 +906,8 @@ def main():
             store_request(cfg, "PUT", PENDING_OBJECT, json.dumps(left).encode())
         except Exception as e:
             print(f"::warning::pending extras not saved: {type(e).__name__}")
-    if stored and (guard.stopped or (missed and mode == "close")):   # kept until the next such run: a later slot does not overwrite it
-        note = {"t": int(t0), "day": day, "slot": slot, "mode": mode, "refused": guard.stopped, "missed": missed}
+    if stored and (guard.stopped or stale or (missed and mode == "close")):   # kept until the next such run: a later slot does not overwrite it
+        note = {"t": int(t0), "day": day, "slot": slot, "mode": mode, "refused": guard.stopped, "missed": missed, "not_final": stale}
         try:
             store_request(cfg, "PUT", ALERT_OBJECT, json.dumps(note).encode())
         except Exception as e:
@@ -889,7 +929,7 @@ def main():
             print(f"::warning::daily pass failed: {type(e).__name__}")
     if ok == 0:
         print(f"::error::ALL SOURCES DOWN slot={slot}: pages={len(recs)} ok=0 errors={errs}")
-    return 0 if stored and ok >= 0.7 * len(recs) and not (missed and mode == "close") else 1   # a close-only page missed at the close turns that run red
+    return 0 if stored and ok >= 0.7 * len(recs) and not ((missed or stale) and mode == "close") else 1   # a close-only page missed at the close turns that run red
 
 
 if __name__ == "__main__":
