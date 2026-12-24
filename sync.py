@@ -157,14 +157,17 @@ def extras_with_retry(root, names, today, guard):
     return [merged[n] for n in names if n in merged]
 
 
-def next_pending(pending, asked, recs, day):
-    """The pending list after this run. A page that failed waits for the next run; a later answer that no longer holds the missed day is reported."""
+def next_pending(pending, asked, recs, day, mode):
+    """The pending list after this run. A page that failed waits for the next run (a close run that fails stores its own day, the newest session); a later answer that no longer holds the missed day is reported."""
     out = dict(pending)
     answers = {r["k"]: r for r in recs if r["s"] == 200}
     for name in close_only(asked):
         missed = out.pop(name, None)
         rec = answers.get(name)
         if rec is None:
+            if mode == "close" and missed and missed != day:
+                print(f"::warning::{name} of {missed} are lost: a newer session has closed")
+                missed = None
             print(f"::warning::{name} of {missed or day} not read; the next run asks again")
             out[name] = missed or day
         elif missed and missed != day:
@@ -809,7 +812,7 @@ def main():
             time.sleep(1 + attempt)
     print(f"pages={len(recs)} ok={ok} skipped={skipped} errors={errs} bytes={len(raw)} fetch_s={fetch_secs} "
           f"total_s={round(time.time() - t0, 1)} stored={stored}")
-    left = next_pending(pending, due, pages_x if stored else [], day)   # nothing counts as read before the file is stored
+    left = next_pending(pending, due, pages_x if stored else [], day, mode)   # nothing counts as read before the file is stored
     if left != as_read:
         try:
             store_request(cfg, "PUT", PENDING_OBJECT, json.dumps(left).encode())

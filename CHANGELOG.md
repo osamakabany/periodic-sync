@@ -5,7 +5,7 @@
 > Only the lines a commit adds are checked; older lines are history.
 
 ## [Unreleased]
-- [periodic-sync] fixed: a missed investors page is asked by ticks every 30 minutes, last and without the repeat, dropped with one warning after the next trading session, and only a close run turns red for it; a stale block_trades entry is removed from the pending file — a page that kept failing never expired and could block every other extra page (2026-12-24)
+- [periodic-sync] fixed: a missed investors page is asked by ticks every 30 minutes, last and without the repeat, dropped with one warning after the next trading session, and only a close run turns red for it; a second failed close stores the newer day and names the older one as lost; a stale block_trades entry is removed from the pending file — a page that kept failing never expired and could block every other extra page (2026-12-24)
 - [periodic-sync] fixed: the first answer 401/403/429 stops the extra pages of that run (no retry on 429; none are asked when the market list or a symbol page was already refused) — a refusal did not stop the remaining requests (2026-12-24)
 - [periodic-sync] fixed: a failed investors or block-trades pull is repeated once after 30 s, then said in a warning, in status/last.json (`extras_failed`), by a red run and in status/extras_pending.json, which the next run reads; a block-trade list of an earlier day cannot be read again (the site lists the current session only) and is reported as lost — these failures were silent (2026-12-24)
 - [periodic-sync] changed: the due extra pages of a slot are asked 4 at a time, in the same order in the slot file — the 27 news pages one by one would have delayed the slot file and the hot loop (HOT_TRADES) at :00 and :30 (2026-12-23)

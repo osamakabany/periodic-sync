@@ -102,3 +102,14 @@ def test_a_stale_block_trades_entry_is_removed_and_reported_once(monkeypatch, ca
     assert "block_trades of 20261223 are lost" in capsys.readouterr().out and json.loads(store[sync.PENDING_OBJECT]) == {}
     run(monkeypatch, store, "20261227", "tick")
     assert "are lost" not in capsys.readouterr().out
+
+
+def test_a_second_failed_close_keeps_the_newer_session(monkeypatch, capsys):
+    store, bad = {}, ("getAllInvestors",)
+    run(monkeypatch, store, "20261223", "close", broken=bad)
+    run(monkeypatch, store, "20261224", "close", broken=bad)
+    assert "investors of 20261223 are lost" in capsys.readouterr().out
+    assert json.loads(store[sync.PENDING_OBJECT]) == {"investors": "20261224"}
+    _, urls = run(monkeypatch, store, "20261227", "tick", update_date="2026-12-24T14:29:58+02:00")    # Sunday: the 24th is still asked
+    assert any("getAllInvestors" in u for u in urls) and json.loads(store[sync.PENDING_OBJECT]) == {}
+    assert "are lost" not in capsys.readouterr().out
