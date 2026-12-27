@@ -95,21 +95,6 @@ def alert_extras(cfg, now_ts, run_url):
         print("alert sent: extras")
 
 
-def alert_refused(cfg, now_ts, run_url):
-    """One Telegram message per day for the refusal record of sync.py (status/refused.json)."""
-    note = read_json(cfg, sync.REFUSED_OBJECT)
-    if not note or now_ts - note.get("t", 0) > EXTRAS_MAX_AGE_H * 3600:
-        return
-    marker = f"alerts/{note.get('day')}/refused.json"
-    if read_json(cfg, marker):
-        return
-    text = (f"Source refused: http={note.get('code')} on {note.get('page')}, day {note.get('day')} slot {note.get('slot')}. "
-            "The pull is back on the old rules for the rest of that day.")
-    if telegram(f"[EGX] Arab Finance cloud pull: {text} {run_url}".strip()):
-        sync.store_request(cfg, "PUT", marker, json.dumps({"t": int(now_ts), "text": text}).encode())
-        print("alert sent: refused")
-
-
 def telegram(text):
     tok, chat = os.environ.get("TELEGRAM_NOTIFY_BOT_TOKEN"), os.environ.get("TELEGRAM_NOTIFY_CHAT_ID")
     if not tok or not chat:
@@ -153,7 +138,6 @@ def main():
             sync.store_request(cfg, "PUT", marker, json.dumps({"t": int(now.timestamp()), "text": text}).encode())
             print(f"alert sent: {kind}")
     alert_extras(cfg, now.timestamp(), run)
-    alert_refused(cfg, now.timestamp(), run)
     return 0
 
 

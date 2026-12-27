@@ -635,8 +635,8 @@ def run_daily(cfg, keys, isins, day_text, root, workers):
         print(f"::warning::daily pass stopped after {guard.hits} answers 429/403")
 
 
-# ---------- traded instruments outside the key list ----------
-ALWAYS_KEYS = ("EGX30ETF", "KASABF", "GTWL_r1", "CCAP_r2", "RUBX_r2")   # traded on 2026-12-27 and not in cfg/keys.json
+# ---------- market list ----------
+# Instruments outside cfg/keys.json (funds, rights) are left out on purpose: the platform keeps them out of its stocks table.
 
 
 def mw_rows(body):
@@ -653,22 +653,6 @@ def number(v):
         return float(v or 0)
     except (TypeError, ValueError):
         return 0.0
-
-
-def missing_keys(keys, body):
-    """ALWAYS_KEYS the market list still has, and every traded .CA instrument, that the key list does not hold."""
-    have = {k.lower() for k in keys}
-    always = {k.lower() for k in ALWAYS_KEYS}
-    out = []
-    for x in mw_rows(body):
-        code = str(x.get("Reuters") or "").strip()
-        key = code[:-3]
-        if not code.upper().endswith(".CA") or key.lower() in have or not KEY_RE.match(key) or not x.get("SYMBOL_CODE"):
-            continue
-        if key.lower() in always or number(x.get("TOTAL_TRADES")) > 0:
-            have.add(key.lower())
-            out.append(key)
-    return out
 
 
 # ---------- tape record: what was held today, and where the tape is short ----------
@@ -725,8 +709,8 @@ def tape_add(tape, key, rows, day, slot):
     return gap
 
 
-def tape_report(tape, body, day, slot, pulled):
-    """(cov_pct, no_pull codes). cov_pct: trades held up to each instrument's LAST_TRADE_DATE over TOTAL_TRADES, all traded instruments.
+def tape_report(tape, body, day, slot, pulled, wanted):
+    """(cov_pct, no_pull codes). cov_pct: trades held up to each instrument's LAST_TRADE_DATE over TOTAL_TRADES, the traded instruments of the key list (`wanted`).
     A key pulled in this run (after the market list was read) that holds fewer is marked short in the record: that gap is proven."""
     date = f"{day[:4]}-{day[4:6]}-{day[6:]}"
     by_key = {k.lower(): k for k in tape["k"]}
@@ -737,7 +721,10 @@ def tape_report(tape, body, day, slot, pulled):
         if total <= 0 or last[:10] != date:
             continue
         code = str(x.get("Reuters") or "").strip()
-        key = by_key.get(code[:-3].lower() if code.upper().endswith(".CA") else code.lower())
+        name = code[:-3].lower() if code.upper().endswith(".CA") else code.lower()
+        if name not in wanted:
+            continue
+        key = by_key.get(name)
         total_all += total
         if key is None:
             no_pull.append(code)
@@ -764,7 +751,7 @@ def tape_save(cfg, tape, slot):
 
 # ---------- fall back after a refusal ----------
 # The first 401/403/429 of a day is stored here; for the rest of that day the hot loop runs as before the opening-minutes rule
-# (rate rule only, ends at 285 s). watch.py sends the object by Telegram.
+# (rate rule only, ends at 285 s). the watchdog reads `refused` in status/last.json.
 REFUSED_OBJECT = "status/refused.json"
 
 
@@ -1040,8 +1027,6 @@ def main():
     if not keys:
         print("no keys")
         return 2
-    added = missing_keys(keys, MW_BODY["b"]) if isins else []
-    keys, prio = keys + added, prio + added     # priority: both kinds at every slot
     jobs = plan(keys, prio, slot, mode, rotate=os.environ.get("SYNC_ROTATE", "1") != "0")
     workers = max(1, min(10, int(os.environ.get("SYNC_WORKERS", "8"))))
     budget = float(os.environ.get("SYNC_BUDGET", "100"))
@@ -1096,7 +1081,7 @@ def main():
             answered = [r for r in recs if r["p"] == "b" and r["s"] == 200]
             gaps = sorted(r["k"] for r in answered if tape_add(tape, r["k"], trade_rows(r["b"]), day, slot))
             pulled = {r["k"] for r in answered}
-            cov, no_pull = tape_report(tape, MW_BODY["b"], day, slot, pulled)
+            cov, no_pull = tape_report(tape, MW_BODY["b"], day, slot, pulled, {k.lower() for k in keys})
             short = sorted(k for k in pulled if k in tape["short"])
             if gaps:
                 meta["gap_keys"] = gaps      # the slot file says which tapes it cannot show as complete

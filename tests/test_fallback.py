@@ -6,7 +6,6 @@ import urllib.error
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import sync   # noqa: E402
-import watch  # noqa: E402
 import test_hot  # noqa: E402
 
 DAY, OBJ = test_hot.DAY, "status/refused.json"
@@ -97,20 +96,3 @@ def test_fall_back_drops_the_opening_minutes_rule(monkeypatch):
     assert not seen
     run(monkeypatch, {})
     assert seen
-
-
-def test_watch_sends_the_refusal_once(monkeypatch):
-    store = {OBJ: json.dumps({"day": DAY, "slot": "1010", "t": 1000, "code": 429, "page": "Feed/symboltrades"}).encode()}
-    sent = []
-
-    def req(cfg, method, key, body=b"", query=""):
-        if method == "PUT":
-            store[key] = body
-            return 200, b""
-        return 200, store[key]
-
-    monkeypatch.setattr(sync, "store_request", req)
-    monkeypatch.setattr(watch, "telegram", lambda text: sent.append(text) or True)
-    watch.alert_refused({}, 1100, "")
-    watch.alert_refused({}, 5000, "")
-    assert len(sent) == 1 and "http=429" in sent[0]

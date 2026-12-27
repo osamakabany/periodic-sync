@@ -24,12 +24,6 @@ def mw(*rows):
     return json.dumps([{"Reuters": r, "SYMBOL_CODE": "EGS" + r, "TOTAL_TRADES": n, "LAST_TRADE_DATE": d} for r, n, d in rows])
 
 
-def test_missing_keys_adds_the_five_and_any_traded_instrument():
-    body = mw(("AAAA.CA", 5, ""), ("NEWX.CA", 3, ""), ("IDLE.CA", None, ""), ("GTWL_r1.CA", None, ""), ("RUBX_r2.CA", 115, ""))
-    assert sync.missing_keys(["aaaa"], body) == ["NEWX", "GTWL_r1", "RUBX_r2"]
-    assert sync.missing_keys(["AAAA"], "not json") == []
-
-
 def test_overlap_gap_and_older_snapshot():
     tape = sync.tape_new(DAY)
     assert not sync.tape_add(tape, "AAAA", trades(0, 50), DAY, "1010")          # first pull: nothing to compare with
@@ -44,11 +38,11 @@ def test_report_counts_only_trades_up_to_the_market_list_time():
     tape = sync.tape_new(DAY)
     sync.tape_add(tape, "AAAA", trades(0, 50), DAY, "1010")
     body = mw(("AAAA.CA", 40, "2026-12-27T10:00:29"), ("SLOW.CA", 10, "2026-12-27T10:00:05"), ("OLD.CA", 7, "2026-12-24T11:00:00"))
-    cov, no_pull = sync.tape_report(tape, body, DAY, "1010", {"AAAA"})
+    cov, no_pull = sync.tape_report(tape, body, DAY, "1010", {"AAAA"}, {"aaaa", "slow"})
     assert cov == 60.0 and no_pull == ["SLOW.CA"]                               # 30 of 40+10: trades after 10:00:29 do not count
     assert tape["short"] == {"AAAA": ["1010", 30, 40]}
     sync.tape_add(tape, "AAAA", trades(0, 50), DAY, "1015")
-    sync.tape_report(tape, mw(("AAAA.CA", 50, "2026-12-27T10:00:49")), DAY, "1015", {"AAAA"})
+    sync.tape_report(tape, mw(("AAAA.CA", 50, "2026-12-27T10:00:49")), DAY, "1015", {"AAAA"}, {"aaaa"})
     assert tape["short"] == {}
 
 
