@@ -81,7 +81,8 @@ def test_switch_leaves_slot_file_identical_and_adds_new_tickets_once(monkeypatch
     rc_on, on, urls_on = run(monkeypatch, "1")
     slot, hot = f"raw/{DAY}/1025.jsonl.gz", f"raw/{DAY}/h1025.jsonl.gz"
     assert rc_off == rc_on == 0 and not urls_off and on[slot] == off[slot] and on["status/last.json"] == off["status/last.json"]
-    assert list(off) == [slot, "status/last.json"] and list(on) == [slot, "status/last.json", hot]
+    record = ["status/tape.json.gz", f"status/gaps_{DAY}.json"]
+    assert list(off) == [slot, *record, "status/last.json"] and list(on) == [slot, *record, "status/last.json", hot]
     meta, rec = lines(on[hot])
     got = [x["TICKET_NUMBER"] for x in json.loads(rec["b"])]
     normal = {x["TICKET_NUMBER"] for r in lines(on[slot])[1:] if r["p"] == "b" for x in json.loads(r["b"])}
@@ -99,4 +100,4 @@ def test_429_stops_the_loop_and_keeps_the_exit_code(monkeypatch, capsys):
 
 def test_close_mode_has_no_hot_loop(monkeypatch):
     rc, puts, _ = run(monkeypatch, "1", mode="close")
-    assert rc == 0 and list(puts) == [f"raw/{DAY}/close.jsonl.gz", "status/last.json"]
+    assert rc == 0 and list(puts) == [f"raw/{DAY}/close.jsonl.gz", "status/tape.json.gz", f"status/gaps_{DAY}.json", "status/last.json"]

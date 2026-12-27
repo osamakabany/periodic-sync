@@ -629,6 +629,133 @@ def run_daily(cfg, keys, isins, day_text, root, workers):
         print(f"::warning::daily pass stopped after {guard.hits} answers 429/403")
 
 
+# ---------- traded instruments outside the key list ----------
+ALWAYS_KEYS = ("EGX30ETF", "KASABF", "GTWL_r1", "CCAP_r2", "RUBX_r2")   # traded on 2026-12-27 and not in cfg/keys.json
+
+
+def mw_rows(body):
+    """Rows of the market list; [] when the body cannot be read."""
+    try:
+        j = json.loads(body)
+        return [x for x in (j if isinstance(j, list) else next((v for v in j.values() if isinstance(v, list)), [])) if isinstance(x, dict)]
+    except (ValueError, AttributeError):
+        return []
+
+
+def number(v):
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def missing_keys(keys, body):
+    """ALWAYS_KEYS the market list still has, and every traded .CA instrument, that the key list does not hold."""
+    have = {k.lower() for k in keys}
+    always = {k.lower() for k in ALWAYS_KEYS}
+    out = []
+    for x in mw_rows(body):
+        code = str(x.get("Reuters") or "").strip()
+        key = code[:-3]
+        if not code.upper().endswith(".CA") or key.lower() in have or not KEY_RE.match(key) or not x.get("SYMBOL_CODE"):
+            continue
+        if key.lower() in always or number(x.get("TOTAL_TRADES")) > 0:
+            have.add(key.lower())
+            out.append(key)
+    return out
+
+
+# ---------- tape record: what was held today, and where the tape is short ----------
+# The trades endpoint returns the last HOT_WINDOW trades only. This object carries, between runs, the newest tickets of each key (to test
+# overlap with the previous pull) and the number of distinct trades held per second (to compare with the market list's TOTAL_TRADES).
+TAPE_OBJECT = "status/tape.json.gz"
+TAPE_SEEN = 200      # newest tickets kept per key
+BUSY_N = 30          # keys polled most often in the opening minutes: the busiest of the previous day in the record
+
+
+def tape_new(day, busy=()):
+    return {"day": day, "busy": list(busy), "k": {}, "gaps": {}, "short": {}}
+
+
+def tape_load(cfg, day):
+    """The record of `day`; None when it cannot be read (then nothing is reported and nothing is overwritten)."""
+    try:
+        data = json.loads(gzip.decompress(store_request(cfg, "GET", TAPE_OBJECT)[1]))
+        if data["day"] == day:
+            return data
+        held = {k: sum(v["h"].values()) for k, v in data["k"].items()}
+        return tape_new(day, sorted(held, key=held.get, reverse=True)[:BUSY_N])
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return tape_new(day)
+        print(f"::warning::tape record unreadable: http={e.code}")
+    except Exception as e:
+        print(f"::warning::tape record unreadable: {type(e).__name__}")
+    return None
+
+
+def tape_add(tape, key, rows, day, slot):
+    """Add one trades answer. True when a full page shares no ticket with the previous pull of the key and is not an older snapshot:
+    trades may have passed between the two (not proof: exactly HOT_WINDOW new trades look the same)."""
+    date = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    rows = [x for x in rows if str(x.get("EXEC_TIME"))[:10] == date]
+    st = tape["k"].setdefault(key, {"seen": [], "top": "", "h": {}})
+    if not rows:
+        return False
+    seen = set(st["seen"])
+    times = [str(x["EXEC_TIME"])[11:19] for x in rows]
+    gap = len(rows) >= HOT_WINDOW and bool(seen) and min(times) >= st["top"] and not any(str(x["TICKET_NUMBER"]) in seen for x in rows)
+    for x, sec in zip(rows, times):
+        ticket = str(x["TICKET_NUMBER"])
+        if ticket not in seen:
+            seen.add(ticket)
+            st["h"][sec] = st["h"].get(sec, 0) + 1
+    st["seen"] = sorted(seen)[-TAPE_SEEN:]
+    st["top"] = max(st["top"], max(times))
+    if gap:
+        slots = tape["gaps"].setdefault(key, [])
+        if slot not in slots:
+            slots.append(slot)
+    return gap
+
+
+def tape_report(tape, body, day, slot, pulled):
+    """(cov_pct, no_pull codes). cov_pct: trades held up to each instrument's LAST_TRADE_DATE over TOTAL_TRADES, all traded instruments.
+    A key pulled in this run (after the market list was read) that holds fewer is marked short in the record: that gap is proven."""
+    date = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    by_key = {k.lower(): k for k in tape["k"]}
+    held_all = total_all = 0
+    no_pull = []
+    for x in mw_rows(body):
+        total, last = number(x.get("TOTAL_TRADES")), str(x.get("LAST_TRADE_DATE") or "")
+        if total <= 0 or last[:10] != date:
+            continue
+        code = str(x.get("Reuters") or "").strip()
+        key = by_key.get(code[:-3].lower() if code.upper().endswith(".CA") else code.lower())
+        total_all += total
+        if key is None:
+            no_pull.append(code)
+            continue
+        held = sum(n for sec, n in tape["k"][key]["h"].items() if sec <= last[11:19])
+        held_all += min(held, total)
+        if key in pulled:
+            if held < total:
+                tape["short"][key] = [tape["short"].get(key, [slot])[0], held, int(total)]   # first slot seen short, latest counts
+            else:
+                tape["short"].pop(key, None)
+    return (round(100 * held_all / total_all, 1) if total_all else None), sorted(no_pull)
+
+
+def tape_save(cfg, tape, slot):
+    """The record and the day's gap list (status/gaps_<day>.json, kept after raw/ is drained). Never fails the run."""
+    try:
+        store_request(cfg, "PUT", TAPE_OBJECT, gzip.compress(json.dumps(tape, separators=(",", ":")).encode(), 6, mtime=0))
+        store_request(cfg, "PUT", f"status/gaps_{tape['day']}.json", json.dumps(
+            {"day": tape["day"], "slot": slot, "no_overlap": tape["gaps"], "short": tape["short"]}, separators=(",", ":")).encode())
+    except Exception as e:
+        print(f"::warning::tape record not saved: {type(e).__name__}")
+
+
 # ---------- hot trades (switch HOT_TRADES=1, tick mode only; default off) ----------
 # The trades endpoint returns the last HOT_WINDOW trades only, so one pull per slot loses trades of busy keys. After the slot file is
 # stored, keep pulling those keys until the next slot takes over and store the trades the slot file does not hold in a second object,
@@ -639,6 +766,13 @@ HOT_MIN_S = 20        # never sooner than this (the site refreshes about every 2
 HOT_SLOW_S = 300      # a key that needs longer than this for HOT_TARGET trades is left to the slot pass
 HOT_MW_S = 150        # second read of the market list, this long after the run started
 HOT_LAG_S = 600       # the market list is about 10 minutes behind the market
+# Opening minutes (2026-12-27: most of the day's missing trades were already missing at the 10:19 market list). A key whose page is still
+# empty has no rate and was not pulled again, so in this window every key has a longest wait, shortest for the busy ones of the day before.
+HOT_OPEN_S = 900      # published market time after 10:00 (real 10:10-10:25 Cairo)
+HOT_OPEN_LEAD_S = 60  # start this long before the first trades are published
+HOT_OPEN_BUSY_S = 20  # longest wait of a busy key
+HOT_OPEN_REST_S = 180  # longest wait of the other keys (30 busy every 20 s + 250 others every 180 s = 2.9 requests/s)
+HOT_OPEN_ALL_S = 100  # longest wait of every key when no busy list exists yet (280 keys = 2.8 requests/s)
 
 
 def trade_rows(body):
@@ -728,13 +862,22 @@ def hot_pull(st, isins, guard):
     return st, status, body
 
 
-def run_hot(cfg, keys, isins, day_text, slot, recs, t0):
+def hot_due(st, now, busy):
+    """When the key is due: by its rate, and in the opening minutes no later than its longest wait."""
+    if not -HOT_OPEN_LEAD_S <= session_seconds(now) < HOT_OPEN_S:
+        return st.due
+    wait = (HOT_OPEN_BUSY_S if st.key in busy else HOT_OPEN_REST_S) if busy else HOT_OPEN_ALL_S
+    return min(st.due, st.last + wait)
+
+
+def run_hot(cfg, keys, isins, day_text, slot, recs, t0, tape=None):
     """Pull the busy keys until HOT_END_S seconds after the run started. Never raises into the caller's exit code."""
     if not isins or not MW_BODY["b"]:
         print("hot: skipped, no market list")
         return
     start = time.time()
-    end = t0 + float(os.environ.get("HOT_END_S", "285"))
+    end = t0 + float(os.environ.get("HOT_END_S", "300"))   # up to the next slot's dispatch: its slot pass takes another 30 s
+    busy = set(tape["busy"]) if tape else set()
     spacing = 1.0 / max(0.1, float(os.environ.get("HOT_RPS", "3")))
     workers = max(1, min(8, int(os.environ.get("HOT_WORKERS", "4"))))
     totals = trade_totals(MW_BODY["b"])
@@ -752,6 +895,8 @@ def run_hot(cfg, keys, isins, day_text, slot, recs, t0):
             return
         ok += 1
         rows = trade_rows(body)
+        if tape is not None:
+            tape_add(tape, st.key, rows, day_text, slot)
         for x in rows:
             ticket = str(x["TICKET_NUMBER"])
             if ticket not in st.seen:
@@ -782,9 +927,9 @@ def run_hot(cfg, keys, isins, day_text, slot, recs, t0):
                                 st.rate = st.mw_rate
                                 st.schedule()
                     continue
-                due = [s for s in states.values() if not s.busy and s.due <= now]
+                due = [s for s in states.values() if not s.busy and hot_due(s, now, busy) <= now]
                 if due:
-                    st = max(due, key=lambda s: s.lost(now))
+                    st = max(due, key=lambda s: (*s.lost(now), s.key in busy, now - s.last))
                     st.busy, next_ok, requests = True, now + spacing, requests + 1
                     if workers == 1:
                         take(hot_pull(st, isins, guard))
@@ -820,6 +965,8 @@ def run_hot(cfg, keys, isins, day_text, slot, recs, t0):
           f"secs={round(time.time() - start, 1)} stored={stored} stopped={guard.stopped}")
     if guard.stopped:
         print(f"::warning::hot loop stopped after {guard.hits} answers 429/403")
+    if tape is not None:
+        tape_save(cfg, tape, slot)
 
 
 # ---------- run ----------
@@ -847,6 +994,8 @@ def main():
     if not keys:
         print("no keys")
         return 2
+    added = missing_keys(keys, MW_BODY["b"]) if isins else []
+    keys, prio = keys + added, prio + added     # priority: both kinds at every slot
     jobs = plan(keys, prio, slot, mode, rotate=os.environ.get("SYNC_ROTATE", "1") != "0")
     workers = max(1, min(10, int(os.environ.get("SYNC_WORKERS", "8"))))
     budget = float(os.environ.get("SYNC_BUDGET", "100"))
@@ -894,6 +1043,25 @@ def main():
         meta["extras_failed"] = missed
     if guard.stopped:
         print(f"::warning::the source refused; {len(due) - len(pages_x)} extra pages not asked")
+    tape = tape_load(cfg, day)
+    status = {}     # fields of status/last.json only
+    if tape is not None:
+        try:
+            answered = [r for r in recs if r["p"] == "b" and r["s"] == 200]
+            gaps = sorted(r["k"] for r in answered if tape_add(tape, r["k"], trade_rows(r["b"]), day, slot))
+            pulled = {r["k"] for r in answered}
+            cov, no_pull = tape_report(tape, MW_BODY["b"], day, slot, pulled)
+            short = sorted(k for k in pulled if k in tape["short"])
+            if gaps:
+                meta["gap_keys"] = gaps      # the slot file says which tapes it cannot show as complete
+            if short:
+                meta["short_keys"] = short
+            status = {"gap_shares": len(gaps)}
+            if MW_BODY["b"]:
+                status.update(cov_pct=cov, no_pull=len(no_pull), no_pull_keys=no_pull)
+        except Exception as e:     # the record must never cost the slot file
+            print(f"::warning::tape record skipped: {type(e).__name__}")
+            tape, status = None, {}
     lines = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + recs + extra]
     raw = gzip.compress("\n".join(lines).encode("utf-8"), 6, mtime=0)
     name = "close" if mode == "close" else slot
@@ -920,14 +1088,16 @@ def main():
             store_request(cfg, "PUT", ALERT_OBJECT, json.dumps(note).encode())
         except Exception as e:
             print(f"::warning::extras alert not saved: {type(e).__name__}")
+    if stored and tape is not None:
+        tape_save(cfg, tape, slot)
     if stored:   # status survives the PC draining raw/ (the watcher reads this, not the slot list)
         try:
-            store_request(cfg, "PUT", "status/last.json", json.dumps(meta).encode())
+            store_request(cfg, "PUT", "status/last.json", json.dumps({**meta, **status}).encode())
         except Exception:
             pass
     if mode == "tick" and stored and os.environ.get("HOT_TRADES", "0") == "1":   # after the slot file; never changes the result
         try:
-            run_hot(cfg, keys, isins, day, slot, recs, t0)
+            run_hot(cfg, keys, isins, day, slot, recs, t0, tape)
         except Exception as e:
             print(f"::warning::hot loop failed: {type(e).__name__}")
     if mode == "close" and stored and os.environ.get("AF_DAILY", "0") == "1":   # after the close file; never changes the result
@@ -946,7 +1116,7 @@ def main():
             key_put = (ALERT_OBJECT, note)
         else:
             del meta["investors_not_final"]
-            key_put = ("status/last.json", meta)
+            key_put = ("status/last.json", {**meta, **status})
         try:
             store_request(cfg, "PUT", key_put[0], json.dumps(key_put[1]).encode())
         except Exception as e:
