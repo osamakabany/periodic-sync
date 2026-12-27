@@ -94,8 +94,8 @@ def test_switch_leaves_slot_file_identical_and_adds_new_tickets_once(monkeypatch
 
 def test_429_stops_the_loop_and_keeps_the_exit_code(monkeypatch, capsys):
     rc, puts, urls = run(monkeypatch, "1", status=429)
-    assert rc == 0 and len(urls) == 3 and f"raw/{DAY}/h1025.jsonl.gz" not in puts
-    assert "::warning::hot loop stopped after 3" in capsys.readouterr().out
+    assert rc == 0 and len(urls) == 1 and f"raw/{DAY}/h1025.jsonl.gz" not in puts
+    assert "::warning::hot loop stopped after 1" in capsys.readouterr().out
 
 
 def test_close_mode_has_no_hot_loop(monkeypatch):

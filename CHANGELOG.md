@@ -5,6 +5,7 @@
 > Only the lines a commit adds are checked; older lines are history.
 
 ## [Unreleased]
+- [periodic-sync] added: the first 401/403/429 of a day is stored in `status/refused.json` (and `refused` in status/last.json), sent once by Telegram, and for the rest of that day the hot loop runs without the opening-minutes rule and ends at 285 s; a run that was refused does not start the hot loop, a refusal inside it ends it at once (before: after 3), and a 429 page is no longer asked twice — the faster pull must give way at the first refusal (2026-12-27)
 - [periodic-sync] added: status/last.json says cov_pct (trades held against the market list's TOTAL_TRADES), gap_shares / gap_keys (full page with no overlap with the previous pull), short_keys, no_pull / no_pull_keys; status/gaps_<day>.json names every share and slot with a gap, and status/tape.json.gz carries the record between runs — a short tape could not be told from a complete one (2026-12-27)
 - [periodic-sync] changed: in the first 15 minutes of published data the hot loop pulls every key again within a longest wait (20 s for the 30 busiest of the day before), and the loop runs to 300 s instead of 285 s — a key with an empty page had no rate and was not pulled, and most of the trades missing on 2026-12-27 were already missing at the 10:19 market list (2026-12-27)
 - [periodic-sync] fixed: EGX30ETF, KASABF, GTWL_r1, CCAP_r2, RUBX_r2 and any other traded instrument outside the key list are pulled at every slot — they were never pulled (2026-12-27)

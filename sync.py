@@ -285,6 +285,9 @@ def turn_half(rest, idx):
 
 
 # ---------- http ----------
+REFUSAL = {}      # {"first": {code, page}}: the first refusal the source gave this run (every request to it goes through fetch)
+
+
 def fetch(url, timeout=25, no_retry=(400, 401, 403, 404, 410)):
     last = 0
     for _ in (0, 1):
@@ -294,6 +297,9 @@ def fetch(url, timeout=25, no_retry=(400, 401, 403, 404, 410)):
                 return r.status, r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             last = e.code
+            if e.code in REFUSED:      # the source saying no is never asked again for the same page
+                REFUSAL.setdefault("first", {"code": e.code, "page": urllib.parse.urlparse(url).path.rsplit("/api/", 1)[-1]})
+                break
             if e.code in no_retry:
                 break
         except Exception:
@@ -756,6 +762,41 @@ def tape_save(cfg, tape, slot):
         print(f"::warning::tape record not saved: {type(e).__name__}")
 
 
+# ---------- fall back after a refusal ----------
+# The first 401/403/429 of a day is stored here; for the rest of that day the hot loop runs as before the opening-minutes rule
+# (rate rule only, ends at 285 s). watch.py sends the object by Telegram.
+REFUSED_OBJECT = "status/refused.json"
+
+
+def refusal_state(cfg, day, slot):
+    """(the record of the day's first refusal or None, fall back). Stores this run's refusal when the day has none yet.
+    A record that cannot be read falls back too. Never fails the run."""
+    unreadable = False
+    try:
+        data = json.loads(store_request(cfg, "GET", REFUSED_OBJECT)[1])
+        if data["day"] == day:
+            return data, True
+    except urllib.error.HTTPError as e:
+        unreadable = e.code != 404
+    except Exception:
+        unreadable = True
+    if unreadable:
+        print("::warning::refusal record unreadable: falling back")
+    if not REFUSAL:
+        return None, unreadable
+    rec = {"day": day, "slot": slot, "t": int(time.time()), **REFUSAL["first"]}
+    print(f"::warning::the source refused (http={rec['code']}): old pull rules for the rest of {day}")
+    for attempt in range(3):
+        try:
+            store_request(cfg, "PUT", REFUSED_OBJECT, json.dumps(rec).encode())
+            break
+        except Exception as e:
+            if attempt == 2:
+                print(f"::warning::refusal record not saved: {type(e).__name__}")
+            time.sleep(1 + attempt)
+    return rec, True
+
+
 # ---------- hot trades (switch HOT_TRADES=1, tick mode only; default off) ----------
 # The trades endpoint returns the last HOT_WINDOW trades only, so one pull per slot loses trades of busy keys. After the slot file is
 # stored, keep pulling those keys until the next slot takes over and store the trades the slot file does not hold in a second object,
@@ -857,7 +898,7 @@ def hot_pull(st, isins, guard):
     path, param, extra = ENDPOINT["b"]
     url = f"{API}{path}?{param}={urllib.parse.quote(isins[st.key.lower()], safe='')}{extra}"
     status, body = fetch(url, timeout=10, no_retry=DAILY_NO_RETRY)
-    if status in (429, 403):
+    if status in REFUSED:
         guard.hit()
     return st, status, body
 
@@ -870,19 +911,21 @@ def hot_due(st, now, busy):
     return min(st.due, st.last + wait)
 
 
-def run_hot(cfg, keys, isins, day_text, slot, recs, t0, tape=None):
-    """Pull the busy keys until HOT_END_S seconds after the run started. Never raises into the caller's exit code."""
+def run_hot(cfg, keys, isins, day_text, slot, recs, t0, tape=None, fallback=False):
+    """Pull the busy keys until HOT_END_S seconds after the run started. The first refusal ends the loop.
+    fallback (the source refused earlier today): no opening-minutes rule, the order and the end of the loop as before it.
+    Never raises into the caller's exit code."""
     if not isins or not MW_BODY["b"]:
         print("hot: skipped, no market list")
         return
     start = time.time()
-    end = t0 + float(os.environ.get("HOT_END_S", "300"))   # up to the next slot's dispatch: its slot pass takes another 30 s
+    end = t0 + float(os.environ.get("HOT_END_S", "285" if fallback else "300"))   # up to the next slot's dispatch: its slot pass takes another 30 s
     busy = set(tape["busy"]) if tape else set()
     spacing = 1.0 / max(0.1, float(os.environ.get("HOT_RPS", "3")))
     workers = max(1, min(8, int(os.environ.get("HOT_WORKERS", "4"))))
     totals = trade_totals(MW_BODY["b"])
     states = hot_seed(keys, isins, recs, totals, t0)
-    guard = Guard(3)
+    guard = Guard(1)
     requests, ok, errs, next_ok, mw_due, pending = 0, 0, {}, start, t0 + HOT_MW_S, []
 
     def take(result):
@@ -916,7 +959,7 @@ def run_hot(cfg, keys, isins, day_text, slot, recs, t0, tape=None):
                 if now >= mw_due:
                     mw_due, next_ok, requests = float("inf"), now + spacing, requests + 1
                     status, body = fetch(API + "marketwatch", timeout=15, no_retry=DAILY_NO_RETRY)
-                    if status in (429, 403):
+                    if status in REFUSED:
                         guard.hit()
                     if status == 200:
                         later = trade_totals(body)
@@ -927,9 +970,9 @@ def run_hot(cfg, keys, isins, day_text, slot, recs, t0, tape=None):
                                 st.rate = st.mw_rate
                                 st.schedule()
                     continue
-                due = [s for s in states.values() if not s.busy and hot_due(s, now, busy) <= now]
+                due = [s for s in states.values() if not s.busy and (s.due if fallback else hot_due(s, now, busy)) <= now]
                 if due:
-                    st = max(due, key=lambda s: (*s.lost(now), s.key in busy, now - s.last))
+                    st = max(due, key=lambda s: s.lost(now) if fallback else (*s.lost(now), s.key in busy, now - s.last))
                     st.busy, next_ok, requests = True, now + spacing, requests + 1
                     if workers == 1:
                         take(hot_pull(st, isins, guard))
@@ -941,6 +984,8 @@ def run_hot(cfg, keys, isins, day_text, slot, recs, t0, tape=None):
             take(f.result())
     finally:
         ex.shutdown()
+    if REFUSAL:
+        refusal_state(cfg, day_text, slot)     # stored at once: the next run reads it
     found = [st for st in states.values() if st.new]
     trades = sum(len(st.new) for st in found)
     stored, size = False, 0
@@ -964,7 +1009,7 @@ def run_hot(cfg, keys, isins, day_text, slot, recs, t0, tape=None):
     print(f"hot: requests={requests} ok={ok} errors={errs} keys={len(found)} trades={trades} bytes={size} "
           f"secs={round(time.time() - start, 1)} stored={stored} stopped={guard.stopped}")
     if guard.stopped:
-        print(f"::warning::hot loop stopped after {guard.hits} answers 429/403")
+        print(f"::warning::hot loop stopped after {guard.hits} refusal(s)")
     if tape is not None:
         tape_save(cfg, tape, slot)
 
@@ -986,6 +1031,7 @@ def main():
     day = os.environ.get("DAY", "")
     if not re.fullmatch(r"\d{8}", day):
         day = f"{now:%Y%m%d}"
+    REFUSAL.clear()
     keys, prio = load_keys(cfg)
     mw_status, isins = isin_map()
     if mw_status != 200 or not isins:
@@ -1062,6 +1108,9 @@ def main():
         except Exception as e:     # the record must never cost the slot file
             print(f"::warning::tape record skipped: {type(e).__name__}")
             tape, status = None, {}
+    refused, fallback = refusal_state(cfg, day, slot)   # before the slot file: a job killed later keeps the record
+    if refused:
+        status["refused"] = refused
     lines = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in [meta] + recs + extra]
     raw = gzip.compress("\n".join(lines).encode("utf-8"), 6, mtime=0)
     name = "close" if mode == "close" else slot
@@ -1095,9 +1144,12 @@ def main():
             store_request(cfg, "PUT", "status/last.json", json.dumps({**meta, **status}).encode())
         except Exception:
             pass
-    if mode == "tick" and stored and os.environ.get("HOT_TRADES", "0") == "1":   # after the slot file; never changes the result
+    hot = mode == "tick" and stored and os.environ.get("HOT_TRADES", "0") == "1"
+    if hot and REFUSAL:
+        print("hot: skipped, the source refused in this run")
+    elif hot:   # after the slot file; never changes the result
         try:
-            run_hot(cfg, keys, isins, day, slot, recs, t0, tape)
+            run_hot(cfg, keys, isins, day, slot, recs, t0, tape, fallback)
         except Exception as e:
             print(f"::warning::hot loop failed: {type(e).__name__}")
     if mode == "close" and stored and os.environ.get("AF_DAILY", "0") == "1":   # after the close file; never changes the result
@@ -1121,6 +1173,8 @@ def main():
             store_request(cfg, "PUT", key_put[0], json.dumps(key_put[1]).encode())
         except Exception as e:
             print(f"::warning::{key_put[0]} not saved: {type(e).__name__}")
+    if REFUSAL:      # the close-only work (daily pages, late investors) can be refused too
+        refusal_state(cfg, day, slot)
     if ok == 0:
         print(f"::error::ALL SOURCES DOWN slot={slot}: pages={len(recs)} ok=0 errors={errs}")
     return 0 if stored and ok >= 0.7 * len(recs) and not ((missed or stale) and mode == "close") else 1   # a close-only page missed at the close turns that run red
