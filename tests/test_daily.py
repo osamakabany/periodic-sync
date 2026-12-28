@@ -67,10 +67,11 @@ def lines(blob):
 
 def test_switch_off_unchanged_on_adds_daily_after_close(monkeypatch):
     rc, puts, urls = run(monkeypatch, daily=False)
-    assert rc == 0 and list(puts) == [f"raw/{THU}/close.jsonl.gz", "status/last.json"]
+    assert rc == 0 and list(puts) == [f"raw/{THU}/close.jsonl.gz", "status/tape.json.gz", f"status/gaps_{THU}.json", "status/last.json"]
     assert not any("News/Company" in u for u in urls)
     rc, puts, urls = run(monkeypatch, daily=True)
-    assert rc == 0 and list(puts) == [f"raw/{THU}/close.jsonl.gz", "status/last.json", f"raw/{THU}/daily.jsonl.gz"]
+    assert rc == 0 and list(puts) == [f"raw/{THU}/close.jsonl.gz", "status/tape.json.gz", f"status/gaps_{THU}.json",
+                                        "status/last.json", f"raw/{THU}/daily.jsonl.gz"]
     meta, *recs = lines(puts[f"raw/{THU}/daily.jsonl.gz"])
     assert meta["thu"] and meta["pages"] == 27 and meta["dead"] == 1 and {r["p"] for r in recs} == {"d"}
     assert any("getSymbolStatistics?symbolCode=EGS1" in u for u in urls) and not any("DEAD" in u for u in urls)
