@@ -333,6 +333,8 @@ def fetch_one(job, isins, jitter, deadline=None):
         return {"p": kind, "k": key, "s": -1, "t": int(time.time()), "b": ""}
     time.sleep(random.random() * jitter)
     t = time.time()
+    if not isins:    # no market list: nothing is asked, so the record must not look like an answer of the source
+        return {"p": kind, "k": key, "s": 0, "t": int(t), "b": ""}
     isin = isins.get(key.lower())
     if not isin:
         return {"p": kind, "k": key, "s": 404, "t": int(t), "b": ""}
@@ -1043,6 +1045,8 @@ def main():
             errs[str(r["s"])] = errs.get(str(r["s"]), 0) + 1
     fetch_secs = round(time.time() - t0, 1)
     meta = {"v": 1, "slot": slot, "mode": mode, "t0": int(t0), "pages": len(recs), "ok": ok, "errs": errs, "skipped": skipped, "fmt": "json", "down": ok == 0, "secs": fetch_secs}
+    if not isins:
+        meta["mw_status"] = mw_status      # why the market list failed; s=0 above means "not asked"
     extra = [{"p": "m", "k": "*", "s": 200, "t": int(t0), "b": MW_BODY["b"]}] if MW_BODY["b"] else []   # not counted in pages/ok
     root = API.rsplit("Feed/", 1)[0] if API.endswith("Feed/") else "https://www.arabfinance.com/api/"
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).strftime("%Y-%m-%d")
