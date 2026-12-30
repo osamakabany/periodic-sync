@@ -1,4 +1,5 @@
 """Offline tests of the fall back after a refusal: a faked 429, then the next run of the same day, then the next day."""
+import gzip
 import json
 import os
 import sys
@@ -84,8 +85,13 @@ def test_a_refusal_in_the_slot_pass_is_asked_once_and_starts_no_hot_loop(monkeyp
         assert got is None and json.loads(puts[OBJ])["code"] == status
         assert sum("EGS2" in u and "symboltrades" in u for u in urls) == 1
         assert json.loads(puts["status/last.json"])["refused"]["code"] == status
-    puts, _, got = run(monkeypatch, {}, refuse=lambda u, after: 403 if u.endswith("/marketwatch") else None)
+    monkeypatch.setitem(sync.MW_BODY, "b", "")    # a real run is a new process: no market list left from the runs above
+    puts, urls, got = run(monkeypatch, {}, refuse=lambda u, after: 403 if u.endswith("/marketwatch") else None)
     assert got is None and json.loads(puts[OBJ])["page"] == "Feed/marketwatch"
+    slot = next(v for k, v in puts.items() if k.startswith(f"raw/{DAY}/"))
+    meta, *rows = [json.loads(x) for x in gzip.decompress(slot).decode().splitlines()]
+    assert meta["mw_status"] == 403 and rows and {r["s"] for r in rows} == {0}      # not asked, never a made-up 404
+    assert not any("symboltrades" in u or "getMarketDepth" in u for u in urls)
 
 
 def test_fall_back_drops_the_opening_minutes_rule(monkeypatch):
